@@ -19,6 +19,7 @@ const getAllPosts = async (req, res) => {
         markup: 1,
         articleUrl: 1,
         publicationDate: 1,
+        changeDate: 1,
         country: 1,
       }
     );
@@ -36,6 +37,7 @@ const getAllPosts = async (req, res) => {
         markup: 1,
         articleUrl: 1,
         publicationDate: 1,
+        changeDate: 1,
         country: 1,
       },
       { skip, limit: Number(limit) }
