@@ -9,7 +9,7 @@ const router = express.Router();
 // Tell the admin editor whether this instance understands the optional slug.
 router.get("/capabilities", (_req, res) => {
   res.set("Cache-Control", "no-store");
-  return res.json({ customArticleSlug: true, ...(enabled() ? { existingArticleMedia: true } : {}) });
+  return res.json({ customArticleSlug: true, ...(enabled() ? { existingArticleMedia: true, existingArticleEditorial: true } : {}) });
 });
 
 //get all post

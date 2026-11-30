@@ -7,7 +7,7 @@ const upload = multer({
     destination: path.join(__dirname, "../temp"),
     filename: (_req, _file, cb) => cb(null, randomUUID()),
   }),
-  limits: { fileSize: 512000, files: 12, fields: 6, parts: 18, fieldSize: 2 * 1024 * 1024 },
+  limits: { fileSize: 512000, files: 12, fields: 7, parts: 20, fieldSize: 2 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) return cb(null, true);
     return cb(Object.assign(new Error("Unsupported photo format."), { status: 400 }));
