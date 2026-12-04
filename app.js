@@ -19,6 +19,7 @@ const { DB_HOST, DB_SERVER, APP_PORT = 4500 } = process.env;
 const postRouter = require("./routes/post");
 const authorRouter = require("./routes/author");
 const countryRouter = require("./routes/country");
+const legacyArticleBodyError = require("./middelwares/legacyArticleBodyError");
 
 const app = express();
 const formatsLogger = app.get("env") === "development" ? "dev" : "short";
@@ -47,6 +48,8 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 app.use((req, res) => {
   res.status(404).json({ message: "Not found" });
 });
+
+app.use(legacyArticleBodyError);
 
 app.use((err, req, res, next) => {
   const { status = 500, message = "Server error" } = err;

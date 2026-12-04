@@ -19,7 +19,13 @@ module.exports = (req, res, next) => {
   if (!req.is("multipart/form-data")) return res.status(415).json({ message: "Expected multipart/form-data." });
   return multipart(req, res, (err) => {
     if (!err) return next();
-    const status = err.code === "LIMIT_FILE_SIZE" || err.code === "LIMIT_FIELD_VALUE" ? 413 : 400;
+    if (err.code === "LIMIT_FIELD_VALUE") {
+      return res.status(413).json({
+        code: "ARTICLE_FIELD_TOO_LARGE",
+        message: "An article field exceeds the 2 MiB limit. No changes were saved.",
+      });
+    }
+    const status = err.code === "LIMIT_FILE_SIZE" ? 413 : 400;
     return res.status(status).json({ message: "Invalid photo upload. Use JPG, PNG or WebP up to 500 KB." });
   });
 };

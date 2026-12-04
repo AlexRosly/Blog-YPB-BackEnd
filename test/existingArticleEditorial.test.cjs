@@ -111,3 +111,19 @@ test("legacy media callers that omit H1 do not clear it", async () => {
   const r = await h.call({ title: state.title, description: state.description, author: state.author, markup: state.markup, media: "{}" }, {});
   assert.equal(r.value.data.result.heading, state.heading);
 });
+
+test("large text-only edit preserves inline HTML, canonical URL, photos, and publication date", async () => {
+  const h = setup();
+  const photoMarkup = '<img src="data:image/jpeg;base64,' + "A".repeat(275000) + '" alt="Existing photo">';
+  const markup = `<p>Updated editorial text</p>${photoMarkup}`;
+  const r = await h.call({ markup });
+  assert.equal(r.http, 200);
+  assert.equal(r.value.data.result.markup, markup);
+  assert.equal(r.value.data.result.articleUrl, state.articleUrl);
+  assert.equal(r.value.data.result.heading, state.heading);
+  assert.deepEqual(r.value.data.result.imageUrl, state.imageUrl);
+  assert.deepEqual(r.value.data.result.publicationDate, firstDate);
+  assert.ok(r.value.data.result.changeDate > firstDate);
+  assert.equal(h.plans, 0);
+  assert.equal(h.writes, 1);
+});
