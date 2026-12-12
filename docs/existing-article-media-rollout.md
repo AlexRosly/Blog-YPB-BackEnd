@@ -27,8 +27,13 @@ PATCH /blog/api/post/update-post-media/:id accepts multipart fields title, descr
 author, markup, revision, and media, plus repeated image blobs (up to 12, 500 KB each,
 JPEG/PNG/WebP). revision must be the ISO string from the existing row's updatedAt.
 media holds cover {alt,caption} and inline descriptors in the actual HTML image order.
-Each existing image index (1 onward) must occur exactly once; ambiguous legacy articles
-and unsupported sources fail closed. A caption-only edit uses zero file parts. Server
+Each existing inline image index (1 onward) must occur exactly once, either in
+inline or in the optional removed array of indices. Omitting removed retains the
+original contract. Index 0 is the cover. Removing a photo detaches it from this
+article and preserves its Cloudinary file. A reorder, removal or caption-only
+edit can use zero file parts. The capability existingArticlePhotoRemoval is
+advertised with existingArticleMedia. Ambiguous legacy articles and unsupported
+sources fail closed. Server
 replaces each staged blob source with a durable uploaded URL, writes markup and ordered
 metadata in one conditional Mongo update and updates changeDate, never publicationDate,
 country, heading or articleUrl. URL/ID of existing cover and retained photos stay the same.

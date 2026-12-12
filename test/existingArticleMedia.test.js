@@ -18,15 +18,15 @@ const manifest = { cover: { alt: "Full cover alt", caption: "" }, inline: [
   { upload: 0, src: "blob:new", alt: "Full new image alt", caption: "Full new image caption" },
   { existing: 1, src: post.imageUrl[1].url },
 ] };
-const fixture = ({ onWrite, onUpload } = {}) => {
+const fixture = ({ onWrite, onUpload, article = post } = {}) => {
   const log = { write: [], upload: [], remove: [], unlink: [] };
   const deps = {
     "node:fs/promises": { unlink: async (p) => log.unlink.push(p) },
     "../../models": { Post: {
-      findById: async () => post,
+      findById: async () => article,
       findOneAndUpdate: async (...args) => {
         log.write.push(args);
-        return onWrite ? onWrite() : { ...post, ...args[1].$set };
+        return onWrite ? onWrite() : { ...article, ...args[1].$set };
       },
     } },
     "../../utils/cloudinary": {
@@ -141,4 +141,61 @@ test("missing, reordered or spoofed image references cannot silently shift slots
   assert.throws(() => rules.buildPlan(post, markup, { ...manifest, inline: manifest.inline.slice(1) }, [{}]), /invalid photo list/);
   assert.throws(() => rules.buildPlan(post, markup, { ...manifest, inline: [...manifest.inline].reverse() }, [{}]), /positions/);
   assert.throws(() => rules.buildPlan({ ...post, markup: "" }, markup, manifest, [{}]), /safely matched/);
+});
+
+test("removal and reorder detach only the named photo and keep the remaining contexts in body order", async () => {
+  const photos = [photo("second", { caption: "Second" }), photo("third", { alt: "Third" })];
+  const article = { ...post, imageUrl: [...post.imageUrl, ...photos],
+    markup: post.markup + photos.map(p => `<img src="${p.url}">`).join("") };
+  const inline = [3, 1].map(i => ({ existing: i, src: article.imageUrl[i].url }));
+  const html = inline.map(i => `<p><img src="${i.src}"></p>`).join("");
+  const f = fixture({ article });
+  await f.invoke({ markup: html, media: JSON.stringify({ cover: manifest.cover, inline, removed: [2] }) }, []);
+  assert.equal(f.res.code, 200);
+  assert.equal(f.res.body.data.result.markup, html);
+  assert.deepEqual(f.res.body.data.result.imageUrl, [
+    { ...article.imageUrl[0], context: manifest.cover }, article.imageUrl[3], article.imageUrl[1],
+  ]);
+  assert.deepEqual(f.log.remove, []);
+  assert.deepEqual(f.log.upload, []);
+});
+
+test("removing all inline photos leaves the cover, and replacing a photo binds its new file", async () => {
+  const coverOnly = fixture();
+  await coverOnly.invoke({ markup: "<p>Text only</p>", media: JSON.stringify({
+    cover: manifest.cover, inline: [], removed: [1],
+  }) }, []);
+  assert.equal(coverOnly.res.code, 200);
+  assert.deepEqual(coverOnly.res.body.data.result.imageUrl.map(p => p.id), ["cover"]);
+  assert.deepEqual(coverOnly.log.remove, []);
+
+  const replacement = fixture();
+  await replacement.invoke({ markup: '<p><img src="blob:new"></p>', media: JSON.stringify({
+    cover: manifest.cover, inline: [manifest.inline[0]], removed: [1],
+  }) });
+  assert.equal(replacement.res.code, 200);
+  assert.deepEqual(replacement.res.body.data.result.imageUrl.map(p => p.id), ["cover", "new"]);
+  assert.equal(replacement.res.body.data.result.markup, `<p><img src="${photo("new").url}"></p>`);
+  assert.deepEqual(replacement.log.remove, []);
+});
+
+test("rejects omissions, unused uploads and invalid removal indices before any write or upload", async () => {
+  for (const removed of [undefined, null, "1", [0], [-1], [2], ["1"], [1, 1]]) {
+    const f = fixture();
+    await assert.rejects(f.invoke({ markup: "<p>Body</p>", media: JSON.stringify({
+      cover: manifest.cover, inline: [], removed,
+    }) }, []), { status: 400 });
+    assert.deepEqual(f.log.write, []);
+  }
+  const keepAndRemove = fixture();
+  await assert.rejects(keepAndRemove.invoke({ media: JSON.stringify({ ...manifest, removed: [1] }) }), { status: 400 });
+  const unusedFile = fixture();
+  await assert.rejects(unusedFile.invoke({ markup: "<p>Body</p>", media: JSON.stringify({
+    cover: manifest.cover, inline: [], removed: [1],
+  }) }), { status: 400 });
+  for (const f of [keepAndRemove, unusedFile]) {
+    assert.deepEqual(f.log.write, []);
+    assert.deepEqual(f.log.upload, []);
+    assert.deepEqual(f.log.remove, []);
+  }
 });

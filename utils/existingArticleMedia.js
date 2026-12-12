@@ -65,23 +65,29 @@ function buildPlan(post, markup, manifest, files) {
   }
   const slots = imageSlots(markup);
   if (!record(manifest) || !record(manifest.cover) || !Array.isArray(manifest.inline) ||
-      slots.length !== manifest.inline.length || slots.length > MAX_INLINE ||
-      files.length > MAX_UPLOADS || slots.length !== previous.length + files.length) {
+      slots.length !== manifest.inline.length || slots.length > MAX_INLINE || files.length > MAX_UPLOADS) {
     throw invalid("The article has an invalid photo list.");
   }
+  const removed = manifest.removed === undefined ? [] : manifest.removed;
+  if (!Array.isArray(removed) || removed.length > previous.length ||
+      removed.some(i => !Number.isInteger(i) || i < 1 || i >= assets.length) ||
+      new Set(removed).size !== removed.length) {
+    throw invalid("Invalid list of photos to remove from this article.");
+  }
   const cover = cleanContext(manifest.cover);
-  const oldIndices = new Set();
+  // Every original inline index must be retained or explicitly removed, never both.
+  const accounted = new Set(removed);
   const uploadIndices = new Set();
   const inline = manifest.inline.map((item, index) => {
     const slot = slots[index];
     if (!record(item) || item.src !== slot.src) throw invalid("The images do not match their positions in the article.");
     if (Object.hasOwn(item, "existing") && !Object.hasOwn(item, "upload")) {
       const i = item.existing;
-      if (!Number.isInteger(i) || i < 1 || i >= assets.length || oldIndices.has(i) ||
+      if (!Number.isInteger(i) || i < 1 || i >= assets.length || accounted.has(i) ||
           (slot.src !== assets[i].url && slot.src !== previous[i - 1].src)) {
         throw invalid("An existing image does not match the original article.");
       }
-      oldIndices.add(i);
+      accounted.add(i);
       return { existing: i };
     }
     if (Object.hasOwn(item, "upload") && !Object.hasOwn(item, "existing")) {
@@ -94,6 +100,9 @@ function buildPlan(post, markup, manifest, files) {
     }
     throw invalid("Unknown article image.");
   });
+  if (accounted.size !== previous.length || uploadIndices.size !== files.length) {
+    throw invalid("The article has an incomplete photo list.");
+  }
   return { assets, cover, inline, slots };
 }
 const escapeAttr = (url) => url.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");

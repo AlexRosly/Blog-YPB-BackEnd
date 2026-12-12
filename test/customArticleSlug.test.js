@@ -16,7 +16,7 @@ function load(relativePath, modules) {
   return module.exports;
 }
 
-function fixture({ duplicate = false, exists, create } = {}) {
+function fixture({ duplicate = false, exists, create, mediaEnabled = false } = {}) {
   const calls = { exists: [], upload: [], create: [], unlink: [] };
   const addPost = load("controllers/post/addPost.js", {
     "../../models": { Post: {
@@ -48,7 +48,7 @@ function fixture({ duplicate = false, exists, create } = {}) {
     express: { Router: () => router },
     "../controllers": { post: { addPost } },
     "../controllers/post/updatePostMedia": () => {},
-    "../utils/existingArticleMedia": { enabled: () => false, requireMediaAdmin: () => {}, MAX_UPLOADS: 12 },
+    "../utils/existingArticleMedia": { enabled: () => mediaEnabled, requireMediaAdmin: () => {}, MAX_UPLOADS: 12 },
     "../middelwares/uploadArticleMedia": () => {},
     "../middelwares": {
       ctrlWrapper: load("middelwares/ctrlWrapper.js", {}),
@@ -92,6 +92,9 @@ test("GET capabilities is no-store with the exact compatible shape", () => {
   assert.equal(res.code, 200);
   assert.equal(res.headers["Cache-Control"], "no-store");
   assert.deepEqual(res.body, { customArticleSlug: true });
+  assert.deepEqual(fixture({ mediaEnabled: true }).capabilities().body, {
+    customArticleSlug: true, existingArticleMedia: true, existingArticleEditorial: true, existingArticlePhotoRemoval: true,
+  });
 });
 
 test("POST custom slug is used independently of the title in Ukraine", async () => {
