@@ -48,7 +48,7 @@ function fixture({ duplicate = false, exists, create, mediaEnabled = false } = {
     express: { Router: () => router },
     "../controllers": { post: { addPost } },
     "../controllers/post/updatePostMedia": () => {},
-    "../utils/existingArticleMedia": { enabled: () => mediaEnabled, requireMediaAdmin: () => {}, MAX_UPLOADS: 12 },
+    "../utils/existingArticleMedia": { enabled: () => mediaEnabled, requireMediaAdmin: () => {}, MAX_UPLOADS: 12, MAX_INLINE: 100 },
     "../middelwares/uploadArticleMedia": () => {},
     "../middelwares": {
       ctrlWrapper: load("middelwares/ctrlWrapper.js", {}),
@@ -94,6 +94,7 @@ test("GET capabilities is no-store with the exact compatible shape", () => {
   assert.deepEqual(res.body, { customArticleSlug: true });
   assert.deepEqual(fixture({ mediaEnabled: true }).capabilities().body, {
     customArticleSlug: true, existingArticleMedia: true, existingArticleEditorial: true, existingArticlePhotoRemoval: true,
+    articlePhotoBatches: { batchSize: 12, maxInline: 100 },
   });
 });
 

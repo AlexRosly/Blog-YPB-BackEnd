@@ -37,6 +37,7 @@ const fixture = ({ onWrite, onUpload, article = post } = {}) => {
       async remove(p) { log.remove.push(p); },
     },
     "../../utils/existingArticleMedia": rules,
+    "../../utils/articlePhotoBatches": { batches: {} },
   };
   const module = { exports: {} };
   compileFunction(readFileSync(require.resolve("../controllers/post/updatePostMedia"), "utf8"),

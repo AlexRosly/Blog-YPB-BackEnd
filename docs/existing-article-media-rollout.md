@@ -24,7 +24,7 @@ verification of actual authorized/anonymous requests remain separate deployment 
 
 ## Request / integrity
 PATCH /blog/api/post/update-post-media/:id accepts multipart fields title, description,
-author, markup, revision, and media, plus repeated image blobs (up to 12, 500 KB each,
+author, markup, revision, media and optional heading, plus image blobs (up to 12 per request, 500 KB each,
 JPEG/PNG/WebP). revision must be the ISO string from the existing row's updatedAt.
 media holds cover {alt,caption} and inline descriptors in the actual HTML image order.
 Each existing inline image index (1 onward) must occur exactly once, either in
@@ -36,7 +36,7 @@ advertised with existingArticleMedia. Ambiguous legacy articles and unsupported
 sources fail closed. Server
 replaces each staged blob source with a durable uploaded URL, writes markup and ordered
 metadata in one conditional Mongo update and updates changeDate, never publicationDate,
-country, heading or articleUrl. URL/ID of existing cover and retained photos stay the same.
+country or articleUrl. Only an explicit headline edit changes heading. URL/ID of existing cover and retained photos stay the same.
 Cloudinary upload uses new random IDs with overwrite disabled. Known failures clean up
 only newly uploaded files. Unknown database write outcome does not delete those objects:
 check the article before retrying and reconcile orphaned objects off the request path.
@@ -45,6 +45,33 @@ No file-deletion, unsafe legacy reconciliation, or public-site changes in this s
 The ordinary JSON path is unchanged. Create now normalizes a single alt/caption into a
 one-item list and stores full context on the post, avoiding the one-letter bug on future
 single covers. Previously stored single letters are not guessed or bulk rewritten.
+
+## More than 12 new files in one edit
+
+Deploy this API before the editor. With the existing authenticated media route
+enabled, GET /blog/api/post/capabilities also returns
+`"articlePhotoBatches": {"batchSize": 12, "maxInline": 100}`. The cover is separate.
+The old single-request format remains supported. No database migration or new
+environment variable is needed. The existing photo format and byte limits still apply.
+
+1. Send each full group of 12 files except the last group to the same PATCH
+   endpoint with only `mode=stage-photos` and `revision`. Keep each opaque
+   `data.batch` receipt in order. No document write or cloud upload happens here.
+2. Send the last 1–12 files with all normal fields and the ordered receipts in
+   `media.batches`. The inline descriptors index all files across all requests.
+   The API checks the complete manifest and revision, uploads at most four
+   photos concurrently, then makes one revision-conditional document update.
+3. Receipts are single use, valid for 30 minutes, and bound to the article ID and
+   revision. All API workers must share one private writable `temp` volume.
+   Keep `temp/.article-batches` on that same filesystem and outside web serving.
+   Allow about 49 MiB per full edit plus space for concurrent or abandoned edits.
+   Consumed batches are removed when the request completes. Startup and five-minute
+   sweeps remove abandoned batches and reclaim interrupted work after one hour.
+4. On staging, replace 30 photos with 30 new files. Check 12 + 12 + 6, exactly one
+   final write and correct image/alt/caption order after reload. Interrupt the
+   second request and retry. Check that a second editor's change produces HTTP 409.
+   Measure final upload time with real Cloudinary against the gateway timeout.
+   If the final result is uncertain, check the saved revision before retrying.
 
 ## Checks before release
 1. Install dependencies and run node --test on a supported Node runtime (18 or newer).

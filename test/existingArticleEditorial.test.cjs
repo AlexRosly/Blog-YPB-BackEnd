@@ -42,6 +42,7 @@ function setup({ conflict = false, missing = false } = {}) {
   const controller = new Module(file);
   controller.filename = file;
   controller.require = (name) => {
+    if (name === "../../utils/articlePhotoBatches") return { batches: {} };
     if (name === "../../models") return { Post };
     if (name === "../../utils/cloudinary") return { uploadArticleMedia() { assert.fail("Unexpected upload"); } };
     if (name === "../../utils/existingArticleMedia") return {

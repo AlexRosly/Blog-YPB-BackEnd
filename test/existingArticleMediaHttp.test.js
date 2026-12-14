@@ -42,9 +42,9 @@ test("HTTP multipart: admin authorization precedes parsing and file limits apply
     assert.equal((await call(makeBody(20, "image/svg+xml"))).status, 400);
     assert.equal((await call("{}")).status, 415);
     assert.equal(calls, 0);
-    const single = await call(makeBody());
+    const single = await call(makeBody(512000));
     assert.equal(single.status, 200);
-    assert.deepEqual((await single.json()).sizes, [20]);
+    assert.deepEqual((await single.json()).sizes, [512000]);
     const cover = await call(makeBody(0));
     assert.deepEqual((await cover.json()).sizes, []);
     assert.equal(calls, 2);

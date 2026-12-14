@@ -1,8 +1,8 @@
 const { timingSafeEqual } = require("node:crypto");
 const { parseFragment } = require("parse5");
 
-const MAX_INLINE = 50;
-const MAX_UPLOADS = 12;
+const MAX_INLINE = 100;
+const MAX_UPLOADS = 12; // Per multipart request, including a save’s final batch.
 const invalid = (message) => Object.assign(new Error(message), { status: 400 });
 const record = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 
@@ -65,7 +65,7 @@ function buildPlan(post, markup, manifest, files) {
   }
   const slots = imageSlots(markup);
   if (!record(manifest) || !record(manifest.cover) || !Array.isArray(manifest.inline) ||
-      slots.length !== manifest.inline.length || slots.length > MAX_INLINE || files.length > MAX_UPLOADS) {
+      slots.length !== manifest.inline.length || slots.length > MAX_INLINE || files.length > MAX_INLINE) {
     throw invalid("The article has an invalid photo list.");
   }
   const removed = manifest.removed === undefined ? [] : manifest.removed;
@@ -123,4 +123,4 @@ function bindMedia(plan, markup, uploads) {
   return { markup, imageUrl };
 }
 
-module.exports = { enabled, requireMediaAdmin, buildPlan, bindMedia, validPhotoUrl, MAX_UPLOADS };
+module.exports = { enabled, requireMediaAdmin, buildPlan, bindMedia, validPhotoUrl, MAX_UPLOADS, MAX_INLINE };

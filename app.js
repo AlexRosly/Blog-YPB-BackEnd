@@ -22,6 +22,7 @@ const countryRouter = require("./routes/country");
 const legacyArticleBodyError = require("./middelwares/legacyArticleBodyError");
 
 const app = express();
+require("./utils/articlePhotoBatches").startCleanup();
 const formatsLogger = app.get("env") === "development" ? "dev" : "short";
 
 app.use(logger(formatsLogger));
