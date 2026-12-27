@@ -38,6 +38,12 @@ app.use(
     credentials: true,
   }),
 );
+// Authenticate news desk commands before parsing. The ordinary blog stays independent.
+if (process.env.TRAVEL_NEWS_ENABLED === "true") {
+  const { travelNewsRouter } = require("./routes/travelNews");
+  app.use("/blog/api/travel-news", travelNewsRouter(() => mongoose.connection.db));
+}
+
 app.use(express.json());
 
 app.use("/blog/api/post", postRouter);
