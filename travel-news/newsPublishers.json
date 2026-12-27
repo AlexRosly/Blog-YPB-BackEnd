@@ -1,0 +1,12 @@
+[
+  {"id":"state","name":"U.S. Department of State","url":"https://travel.state.gov/_res/rss/TAsTWs.xml"},
+  {"id":"nps","name":"National Park Service","url":"https://www.nps.gov/solr/?q=*&fl=Title,Abstract,Sites_Item,Date_Released,PageURL&fq=Category:%22News%22&fq=Type:%22Park%22&fq=-Date_Released:%5BNOW%20TO%20*%5D&fq=-Allow_Listing_Display:false&fq=-Tags_Item:%22Alert%22&sort=Date_Released%20desc&rows=60&wt=json"},
+  {"id":"faa","name":"Federal Aviation Administration","url":"https://www.faa.gov/newsroom/press_releases/rss"},
+  {"id":"pit","name":"Pittsburgh International Airport","url":"https://blueskypit.com/category/air-service/feed/","delay":10000},
+  {"id":"mia","name":"Miami International Airport","url":"https://news.miami-airport.com/feed/","delay":5000},
+  {"id":"tpa","name":"Tampa International Airport","url":"https://news.tampaairport.com/feed/","delay":5000},
+  {"id":"downeaster","name":"Northern New England Passenger Rail Authority","url":"https://www.nnepra.com/feed/"},
+  {"id":"capitol","name":"Capitol Corridor","url":"https://www.capitolcorridor.org/feed/"},
+  {"id":"hawaii","name":"Hawaiʻi Department of Land and Natural Resources","url":"https://dlnr.hawaii.gov/blog/category/news/feed/"},
+  {"id":"doi","name":"U.S. Department of the Interior","url":"https://www.doi.gov/news"}
+]

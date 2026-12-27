@@ -1,0 +1,46 @@
+{
+  "amtrak-floridian-2027": {
+    "title": "Amtrak Floridian refunds and train changes for March 2027",
+    "href": "https://media.amtrak.com/2026/12/amtrak-to-resume-full-new-york-florida-and-chicago-washington-services/"
+  },
+  "philadelphia-shannon-2027": {
+    "title": "American adds Philadelphia–Shannon flights for the 2027 Ryder Cup",
+    "href": "https://news.aa.com/news/news-details/2026/American-Airlines-Official-Airline-of-Ryder-Cup-USA-tees-up-special-flights-to-Ireland-for-the-2027-Ryder-Cup-NET-RTS-12/default.aspx"
+  },
+  "montreal-igloofete-2027": {
+    "title": "Igloofête 2027 brings four free Saturdays to Montréal’s Old Port",
+    "href": "https://igloofest.ca/en/news/igloofete-2027"
+  },
+  "downeaster-january-2027": {
+    "title": "Amtrak Downeaster offers $13 fares to Maine in January 2027",
+    "href": "https://media.amtrak.com/2026/12/amtrak-downeaster-celebrates-25-years-of-service/",
+    "actions": [
+      "https://amtrakdowneaster.com/deals-discounts/deals/january-sale/"
+    ]
+  },
+  "shenandoah-road-alerts": {
+    "title": "How to check Skyline Drive closures in Shenandoah this winter",
+    "href": "https://www.nps.gov/shen/planyourvisit/winter.htm",
+    "actions": [
+      "https://www.nps.gov/shen/planyourvisit/conditions.htm"
+    ]
+  },
+  "badwater-road-december-2026": {
+    "title": "Death Valley reopens 17 miles of Badwater Road after flooding",
+    "href": "https://www.nps.gov/deva/learn/news/12-9-2026.htm",
+    "actions": [
+      "https://www.nps.gov/deva/planyourvisit/conditions.htm"
+    ]
+  },
+  "seattle-singapore-2027": {
+    "title": "Delta plans nonstop Seattle–Singapore flights for late 2027",
+    "href": "https://news.delta.com/sea-you-singapore-delta-expands-pacific-new-nonstop-service"
+  },
+  "nyc-hotel-week-2027": {
+    "title": "NYC Hotel Week 2027 offers 25% off select room rates",
+    "href": "https://business.nyctourism.com/press-media/press-releases/nyc-hotel-week-2027",
+    "actions": [
+      "https://www.nyctourism.com/hotel-week/"
+    ]
+  }
+}
