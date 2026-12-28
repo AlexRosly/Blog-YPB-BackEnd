@@ -1,5 +1,7 @@
 'use strict';
 
+const { eastern } = require('./newsRules.js');
+
 // A journal in one isolated collection. Each edit is ONE insert, including
 // its resulting article version, budget and desk settings. The numeric _id
 // is also the compare-and-swap revision. This works on a standalone MongoDB.
@@ -42,6 +44,18 @@ function createStore(db) {
     const row = await collection.findOne({ _id: { $gt: 0, $lte: revision }, snapshot: { $exists: true } },
       { sort: { _id: -1 }, projection: { snapshot: 1 } });
     return row?.snapshot || null;
+  }
+  // Count reservations, including interrupted and discarded drafts. The desk
+  // displays only 100 recent events. Use the full journal at the same revision
+  // as append(), so parallel workers cannot both reserve the last slot.
+  async function countStarts(revision, month) {
+    return collection.countDocuments({
+      _id: { $gt: 0, $lte: revision },
+      'event.action': 'start',
+      $expr: { $eq: [{ $dateToString: {
+        date: { $toDate: '$event.at' }, format: '%Y-%m', timezone: eastern.resolvedOptions().timeZone,
+      } }, month] },
+    });
   }
   function settingsOf(state) {
     const { mode, modeRevision = 0, budget = null, dismissed = [] } = state;
@@ -98,6 +112,6 @@ function createStore(db) {
       { $set: { until: new Date(+now + ttl), owner: done ? null : owner } });
     if (!result.matchedCount) throw new Error('Scheduler lease expired');
   }
-  return { read, change, saveSnapshot, claim, renew, append, head };
+  return { read, change, saveSnapshot, claim, renew, append, head, countStarts };
 }
 module.exports = { DeskError, createStore };

@@ -26,14 +26,15 @@ const completed = value => ({
 });
 
 // Never use a real key or network. Check the call log outside the fake to catch swallowed transport errors.
-async function run({ item = notice, body = html, first = completed({ copy }), second = completed(audit) } = {}) {
+async function run({ item = notice, body = html, first = completed({ copy }), second = completed(audit),
+  model = 'configured' } = {}) {
   const calls = [];
   const fetcher = async (url, options) => {
     calls.push({ url, ...options });
     if (calls.length === 1) return new Response(body);
     return Response.json(calls.length === 2 ? first : second);
   };
-  const result = await writeDraft(item, { apiKey: 'fixture', model: 'configured', now, fetcher });
+  const result = await writeDraft(item, { apiKey: 'fixture', model, now, fetcher });
   return { calls, ...result };
 }
 
@@ -62,6 +63,55 @@ test('writer rechecks the official page and requires an independent grounded rev
     assert.deepEqual(data.copy, call === write ? undefined : copy);
   }
   assert.notEqual(JSON.parse(write.body).instructions, JSON.parse(review.body).instructions);
+});
+
+test('Sol 6.2 Medium applies to both Responses requests and leaves other model settings alone', async t => {
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  for (const model of ['gpt-6.2-sol', 'configured']) {
+    const { calls, ...result } = await run({ model });
+    assert.deepEqual(result, { copy, reason: '' });
+    assert.equal(calls.length, 3);
+    assert.notEqual(calls[1].signal, calls[2].signal);
+    for (const [index, name] of [[1, 'travel_report'], [2, 'travel_review']]) {
+      const { body, signal } = calls[index];
+      const request = JSON.parse(body);
+      const sol = model === 'gpt-6.2-sol';
+      assert.equal(request.model, model);
+      assert.deepEqual(request.reasoning, sol ? { effort: 'medium' } : undefined);
+      assert.equal(request.max_output_tokens, sol ? 8000 : 3200);
+      assert.equal(timeout.mock.calls.find(c => c.result === signal).arguments[0], sol ? 120000 : 60000);
+      assert.equal(request.store, false);
+      assert.equal(request.text.format.strict, true);
+      assert.equal(request.text.format.name, name);
+    }
+  }
+});
+
+test('Sol never accepts an incomplete or failed response even if it contains valid JSON', async () => {
+  for (const status of ['incomplete', 'failed']) {
+    const model = 'gpt-6.2-sol';
+    const report = await run({ model, first: { ...completed({ copy }), status } });
+    assert.equal(report.calls.length, 2);
+    assert.equal(report.copy, null);
+    assert.ok(report.reason);
+    const review = await run({ model, second: { ...completed(audit), status } });
+    assert.equal(review.calls.length, 3);
+    assert.ok(review.reason);
+  }
+});
+
+test('a Sol timeout never retries the paid step or approves a report', async () => {
+  for (const timeoutAt of [2, 3]) {
+    let calls = 0;
+    const result = writeDraft(notice, { apiKey: 'fixture', model: 'gpt-6.2-sol', now, fetcher: async () => {
+      calls++;
+      if (calls === timeoutAt) throw new DOMException('test timeout', 'TimeoutError');
+      return calls === 1 ? new Response(html) : Response.json(completed({ copy }));
+    } });
+    if (timeoutAt === 2) await assert.rejects(result, { message: 'Travel News model request failed' });
+    else assert.deepEqual(await result, { copy, reason: 'Review unavailable. Check the draft manually.' });
+    assert.equal(calls, timeoutAt);
+  }
 });
 
 test('unconfigured, expired, off-origin, misclassified or sensitive inputs never call the model', async () => {
