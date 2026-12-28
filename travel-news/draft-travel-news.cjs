@@ -78,13 +78,17 @@ function articleText(body, title, publisher) {
 }
 
 async function generate({ apiKey, model, fetcher }, name, schema, instructions, input) {
+  // The same profile applies to the report and its separate source review.
+  const sol = model === 'gpt-6.2-sol';
   let response;
   try {
     response = await fetcher('https://api.openai.com/v1/responses', {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(sol ? 120000 : 60000),
       headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model, store: false, tools: [], max_output_tokens: 3200, instructions, input: JSON.stringify(input),
+        model, store: false, tools: [], max_output_tokens: sol ? 8000 : 3200,
+        ...(sol && { reasoning: { effort: 'medium' } }),
+        instructions, input: JSON.stringify(input),
         text: { format: { type: 'json_schema', name, strict: true, schema } },
       }),
     });

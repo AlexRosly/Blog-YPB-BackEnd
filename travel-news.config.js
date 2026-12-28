@@ -6,7 +6,8 @@ module.exports = {
     exec_mode: 'fork',
     instances: 1,
     restart_delay: 60000,
-    kill_timeout: 180000,
+    // Allow an in-flight source check and both 120 s model requests to finish.
+    kill_timeout: 300000,
     watch: false,
   }],
 };

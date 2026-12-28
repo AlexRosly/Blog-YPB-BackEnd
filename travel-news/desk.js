@@ -9,6 +9,7 @@ const originalSources = require('./travelNewsSources.json');
 const modes = ['manual', 'draft', 'auto'];
 const categories = ['Flights', 'Travel Alerts', 'Destinations', 'National Parks', 'Travel Deals'];
 const day = 86400000;
+const monthlyLimit = 450;
 const seedKeys = new Set(Object.values(originalSources).flatMap(({ href, actions = [], title }) =>
   [href, ...actions].flatMap(url => identity(url, title))));
 const duplicate = (set, notice) => identity(notice.href, notice.title).some(key => set.has(key));
@@ -221,12 +222,17 @@ function sensitive(n) {
     /\b(emergency|evacuat\w*|fatal\w*|death|injur\w*|warnings?|hurricane|wildfires?|flood\w*|shooting|visas?|advisory|advisories|ground stop|safety)\b/i.test(n.title);
 }
 
-// Reserve an attempt before calling the writer. Restarts, parallel runs and provider failures
-// consume the same daily budget. No hidden retries, no promotion of a previous draft.
+// One reservation covers both writing and review. No retries or refunds on
+// interruption, failed verification or provider errors. No pricing data.
 async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}) {
   if (!configured()) return;
   if ((await store.read()).mode === 'manual') return;
-  for (let index = 0; index < 2; index++) {
+  const setting = process.env.TRAVEL_NEWS_DAILY_LIMIT ?? '5';
+  if (!/^(?:[1-9]|1[0-7])$/.test(setting)) throw new Error('TRAVEL_NEWS_DAILY_LIMIT must be from 1 to 17');
+  const dailyLimit = Number(setting);
+  // Four regular scans per day. Keep the original 2 per scan at the default of 5.
+  const perScan = Math.ceil(dailyLimit / 4);
+  for (let index = 0; index < perScan; index++) {
     await ensureLease();
     const start = clock();
     const date = eastern.format(start);
@@ -234,12 +240,13 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
     await store.change(async state => {
       if (state.mode === 'manual') return;
       const used = state.budget?.date === date ? state.budget.count : 0;
-      if (used >= 5) return;
+      if (used >= dailyLimit) return;
       const { notices } = scan(state.snapshot, start);
       const notice = available(state, notices).find(n => !sensitive(n) &&
         !state.dismissed?.some(record => record.id === n.id && record.date === n.date) &&
         start.getTime() - Date.parse(n.checkedAt) < 3600000 && Date.parse(date) - Date.parse(n.date) <= 2 * day);
       if (!notice) return;
+      if (await store.countStarts(state.revision, date.slice(0, 7)) >= monthlyLimit) return;
       const item = draft(notice, start.toISOString());
       item.reason = 'Writing or interrupted. Automatic publication requires a successful review.';
       item.attempt = randomUUID();
