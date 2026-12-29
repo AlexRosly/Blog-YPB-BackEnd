@@ -2,6 +2,7 @@
 
 const { randomUUID, createHash } = require('node:crypto');
 const { DeskError } = require('./store.js');
+const { checkedPhoto } = require('./newsPhotoRules');
 const { eastern, words, identity, timely, storyUrl } = require('./newsRules.js');
 const publishers = require('./newsPublishers.json');
 const { maxItems, generationLimits } = require('./newsCapacity');
@@ -110,6 +111,8 @@ function publicEntry(item, today) {
     (item.autoPublished && (!item.aiDrafted || item.reason !== '' || sensitive(notice)))) return null;
   const { title, summary, country, sections, description } = validateCopy(item.copy);
   const { category, publisher: name, href, date } = notice;
+  const licensed = process.env.TRAVEL_NEWS_PHOTOS_ENABLED !== 'false' &&
+    /^[0-9a-f]{64}$/.test(item.photoEvidence?.sha256) && checkedPhoto(item.photo, notice);
   const link = category === 'Flights'
     ? { kind: 'flights', label: 'Check airports and flights', href: '/live-flights-map' }
     : { kind: 'weather', label: 'Check your local forecast', href: '/global-weather' };
@@ -118,7 +121,7 @@ function publicEntry(item, today) {
       id, title, summary, country, category, published, through, format: 'news',
       aiDrafted: item.aiDrafted, autoPublished: item.autoPublished,
       source: { name, href, date, updated: notice.publisherId === 'state' },
-      photo: { src: '/social/travel-resources.png', alt: 'The Wandered Travel Resources',
+      photo: licensed || { src: '/social/travel-resources.png', alt: 'The Wandered Travel Resources',
         credit: 'The Wandered', href: '/authors#travel-news-policy' },
       links: [link],
     },
@@ -142,7 +145,7 @@ async function dashboard(store, now = new Date()) {
   const state = await store.read();
   const feed = scan(state.snapshot, now);
   return { revision: state.revision, quotaMetric: 'autoPublished', mode: state.mode, configured: configured(),
-    items: state.items.map(({ attempt, sourceDigest, ...item }) => item),
+    items: state.items.map(({ attempt, sourceDigest, photoEvidence, ...item }) => item),
     notices: available(state, feed.notices), events: state.events, lastScan: feed.lastScan };
 }
 
@@ -214,6 +217,11 @@ async function edit(command, store, now = new Date()) {
       if (action === 'save') {
         if (item.status === 'published') throw new DeskError('Withdraw the report before editing.');
         item.copy = validateCopy(command.copy);
+        // Reassess image relevance if a corrected text is published later.
+        if (item.photoEvidence) {
+          delete item.photo;
+          delete item.photoEvidence;
+        }
         item.status = 'draft';
         item.reason = 'Edited manually. Check the source before publishing.';
       } else if (action === 'publish') {
