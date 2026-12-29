@@ -211,3 +211,79 @@ test('DOI related release cards are excluded without accepting a second full art
   assert.equal(ambiguous.calls.length, 1);
   assert.ok(ambiguous.reason);
 });
+
+test('both existing model calls compare published coverage, rejecting duplicates without a third call', async () => {
+  const comparison = [{ title: 'Seasonal flights to Sample Bay', date: '2026-12-20', summary: 'A prior release.' }];
+  const requests = [];
+  const result = await writeDraft(notice, {
+    apiKey: 'offline', model: 'fixture', now, related: () => comparison,
+    fetcher: async (url, options) => {
+      if (url === notice.url) return new Response(html);
+      requests.push(JSON.parse(options.body));
+      return Response.json(completed(requests.length === 1 ? { copy } : { decision: 'duplicate', evidence: [] }));
+    },
+  });
+  assert.deepEqual(requests.map(r => r.text.format.name), ['travel_report', 'travel_review']);
+  for (const r of requests) {
+    assert.deepEqual(JSON.parse(r.input).priorCoverage, comparison);
+    assert.match(r.instructions, /duplicate detection only/);
+  }
+  assert.match(requests[0].instructions, /Return null copy if this event/);
+  assert.ok(requests[1].text.format.schema.properties.decision.enum.includes('duplicate'));
+  assert.equal(result.copy, null);
+  assert.match(result.reason, /already be covered/);
+});
+
+test('facts and review evidence from another article cannot validate the new one', async () => {
+  for (const stage of ['draft', 'review']) {
+    let calls = 0;
+    const prior = 'Express fares for families cost $89';
+    const result = await writeDraft(notice, {
+      apiKey: 'offline', model: 'fixture', now, related: () => [{ title: prior }],
+      fetcher: async url => {
+        if (url === notice.url) return new Response(html);
+        if (++calls === 1) return Response.json(completed({ copy: stage === 'draft' ? { ...copy, title: prior } : copy }));
+        return Response.json(completed({ decision: 'supported', evidence: [prior, audit.evidence[1]] }));
+      },
+    });
+    assert.equal(calls, stage === 'draft' ? 1 : 2);
+    assert.match(result.reason, stage === 'draft' ? /unsupported/ : /evidence/);
+  }
+});
+
+test('identical release under unrelated headlines stops before another model call, even after restart', async t => {
+  const { fixture } = require('./mongo.cjs');
+  const { createStore } = require('../../travel-news/store');
+  const { edit, readPublic, dashboard, runDesk } = require('../../travel-news/desk');
+  const { store, db } = await fixture(t);
+  const original = process.env;
+  process.env = { TRAVEL_NEWS_OPENAI_KEY: 'offline', TRAVEL_NEWS_MODEL: 'fixture', TRAVEL_NEWS_DAILY_LIMIT: '50' };
+  t.after(() => { process.env = original; });
+  const next = { ...notice, publisher: 'delta', url: 'https://news.delta.com/schedules',
+    title: 'New flights connect the coast and the mountains' };
+  const snapshot = (at, item) => ({ version: 1, generatedAt: at.toISOString(),
+    items: [{ ...item, checkedAt: at.toISOString() }], sources: [{ id: item.publisher }] });
+  await store.saveSnapshot(snapshot(now, notice));
+  await edit({ revision: 1, action: 'mode', mode: 'auto' }, store, now);
+  const calls = [];
+  let time = now;
+  const worker = (item, options) => writeDraft(item, {
+    ...options, now: time, fetcher: async (url, request) => {
+      if (url === item.url) return new Response(html.replace(notice.title, item.title));
+      calls.push(JSON.parse(request.body).text.format.name);
+      return Response.json(completed(calls.length === 1 ? { copy } : audit));
+    },
+  });
+  await runDesk(worker, store, () => time);
+  time = new Date(+now + 6 * 3600000);
+  await store.saveSnapshot(snapshot(time, next));
+  await runDesk(worker, createStore(db), () => time);
+  const publicData = await readPublic(store, time);
+  const desk = await dashboard(store, time);
+  assert.equal(publicData.published.length, 1);
+  assert.equal(desk.items.length, 2);
+  assert.match(desk.items.find(i => i.status === 'draft').reason, /already be covered/);
+  assert.deepEqual(calls, ['travel_report', 'travel_review']);
+  assert.match((await store.read()).items[0].sourceDigest, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify([desk, publicData]), /sourceDigest|Advance bookings are required/);
+});

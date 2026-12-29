@@ -1,6 +1,7 @@
 'use strict';
 
 const { eastern } = require('./newsRules.js');
+const { usageReport } = require('./newsUsage.js');
 
 // A journal in one isolated collection. Each edit is ONE insert, including
 // its resulting article version, budget and desk settings. The numeric _id
@@ -86,12 +87,14 @@ function createStore(db) {
     }
     await append(state.revision, settingsOf(state), fields);
   }
-  async function saveSnapshot(next) {
+  async function saveSnapshot(next, limits) {
     const top = await head();
     const revision = top?._id || 0;
     const previous = await snapshot(revision);
     if (previous && previous.generatedAt >= next.generatedAt) throw new DeskError('Outdated source refresh.', 409);
-    await append(revision, top?.settings || settingsOf({ mode: 'manual' }), { snapshot: next });
+    const fields = { snapshot: next };
+    if (limits !== undefined) fields.scanLimits = limits;
+    await append(revision, top?.settings || settingsOf({ mode: 'manual' }), fields);
   }
   // Durable single scheduler across PM2 restarts. The lease expires after a
   // crash. Budget reservations still commit before any external writer call.
@@ -112,6 +115,18 @@ function createStore(db) {
       { $set: { until: new Date(+now + ttl), owner: done ? null : owner } });
     if (!result.matchedCount) throw new Error('Scheduler lease expired');
   }
-  return { read, change, saveSnapshot, claim, renew, append, head, countStarts };
+  // A full outage must retain the last good public snapshot but still remember 403s.
+  async function readCooldowns(owner) {
+    const doc = await collection.findOne({ _id: 'scheduler', owner }, { projection: { cooldowns: 1 } });
+    if (!doc) throw new Error('Scheduler lease expired');
+    return doc.cooldowns || [];
+  }
+  async function saveCooldowns(owner, now, cooldowns) {
+    const result = await collection.updateOne({ _id: 'scheduler', owner, until: { $gt: now } },
+      { $set: { cooldowns } });
+    if (!result.matchedCount) throw new Error('Scheduler lease expired');
+  }
+  const usage = (top, day) => usageReport(collection, top, day);
+  return { read, change, saveSnapshot, claim, renew, append, head, countStarts, readCooldowns, saveCooldowns, usage };
 }
 module.exports = { DeskError, createStore };

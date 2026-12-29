@@ -3,7 +3,9 @@ const { sources, storyUrl, words, parseFeed, classify, verifyPage } = require('.
 
 const { eastern, identity, timely } = require('./newsRules.js');
 const day = 86400000;
-const maxPerSource = 5;
+const { maxPerSource, maxItems } = require('./newsCapacity');
+const concurrency = 8;
+const sourceTimeout = 120000; // Five waves of 8 fit within the 15-minute lease.
 const maxBytes = 2 * 1024 * 1024;
 
 async function readText(response) {
@@ -22,8 +24,9 @@ async function readText(response) {
 }
 
 // A fixed feed can only link to its own HTTPS origin, including every redirect.
-async function request(source, link, fetcher = fetch) {
-  const signal = AbortSignal.timeout(22000);
+async function request(source, link, fetcher = fetch, deadline) {
+  const timeout = AbortSignal.timeout(22000);
+  const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
   let url = link;
   for (let hop = 0; hop <= 3; hop++) {
     if (url !== source.url && !storyUrl(source, url)) throw new Error('Unapproved link');
@@ -35,7 +38,7 @@ async function request(source, link, fetcher = fetch) {
     await response.body?.cancel();
     const location = response.headers.get('location');
     if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
-      throw new Error('HTTP ' + response.status);
+      throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
     }
     url = new URL(location, url).href;
     if (!storyUrl(source, url)) throw new Error('Unapproved redirect');
@@ -44,32 +47,47 @@ async function request(source, link, fetcher = fetch) {
 }
 
 function reader(source) {
+  const deadline = AbortSignal.timeout(sourceTimeout);
   let next = 0;
   return async url => {
     for (let attempt = 0; ; attempt++) {
       const wait = next - Date.now();
-      if (wait > 0) await sleep(wait);
+      if (wait > 0) await sleep(wait, undefined, { signal: deadline });
+      deadline.throwIfAborted();
       next = Date.now() + (source.delay ?? 1500);
       try {
-        return await request(source, url);
+        return await request(source, url, fetch, deadline);
       } catch (error) {
         if (attempt || !/^(HTTP 5\d\d|fetch failed|The operation was aborted due to timeout)/.test(error.message)) throw error;
-        await sleep(1500);
+        await sleep(1500, undefined, { signal: deadline });
       }
     }
   };
 }
 
-async function collectSource(source, read, now) {
+function block(stats, stage, now) {
+  stats.httpStatus = 403;
+  stats.stage = stage;
+  stats.retryAt = new Date(+now + day).toISOString();
+}
+
+async function collectSource(source, makeReader, now, cooldown) {
   const stats = { id: source.id, name: source.name, received: 0, invalid: 0, outsideWindow: 0,
     irrelevant: 0, duplicates: 0, checked: 0, failures: 0, verified: 0 };
   const stories = [];
   const today = eastern.format(now);
-  let rows;
+  if (cooldown && Date.parse(cooldown.retryAt) > +now && Date.parse(cooldown.retryAt) <= +now + day) {
+    Object.assign(stats, { skipped: true, httpStatus: 403, stage: cooldown.stage,
+      retryAt: cooldown.retryAt, error: 'Waiting after HTTP 403', unavailable: cooldown.stage === 'feed' });
+    return { stats, stories };
+  }
+  let rows, read;
   try {
+    read = makeReader(source);
     const feed = await read(source.url);
     rows = parseFeed(source, feed.body);
-  } catch {
+  } catch (error) {
+    if (error.status === 403) block(stats, 'feed', now);
     stats.error = 'Feed unavailable or unreadable';
     stats.unavailable = true;
     return { stats, stories };
@@ -111,32 +129,53 @@ async function collectSource(source, read, now) {
       for (const key of identity(url, item.title)) seen.add(key);
       stories.push({ publisher: source.id, category: item.category, title: item.title, date: item.date, url,
         checkedAt: now.toISOString() });
-    } catch { stats.failures++; }
+    } catch (error) {
+      stats.failures++;
+      if (error.status === 403) {
+        block(stats, 'page', now);
+        stats.error = 'Publisher denied page access';
+        break; // Do not try the remaining links on a refusing origin.
+      }
+    }
   }
-  if (stats.checked && stats.checked === stats.failures) stats.error = 'No matching source pages';
+  if (!stats.error && stats.checked && stats.checked === stats.failures) stats.error = 'No matching source pages';
   return { stats, stories };
 }
 
 // An unreachable feed can briefly retain previously verified items. A healthy feed is
 // authoritative, including when an article disappears, changes date or no longer verifies.
-async function collect({ previous = [], now = new Date(), feeds = sources, makeReader = reader } = {}) {
-  const batches = await Promise.all(feeds.map(source => collectSource(source, makeReader(source), now)));
+async function collect({ previous = [], now = new Date(), feeds = sources, makeReader = reader, cooldowns = [] } = {}) {
+  // Preserve publisher order regardless of network timing, including for duplicate stories.
+  const batches = new Array(feeds.length);
+  let next = 0;
+  async function scan() {
+    while (next < feeds.length) {
+      const index = next++;
+      const source = feeds[index];
+      const cooldown = cooldowns.find(c => c.id === source.id);
+      batches[index] = await collectSource(source, makeReader, now, cooldown);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, feeds.length) }, scan));
   const results = batches.flatMap(({ stats, stories }) => {
     const rows = stats.unavailable
       ? previous.filter(item => item?.publisher === stats.id && typeof item.title === 'string' &&
         storyUrl(feeds.find(feed => feed.id === stats.id), item.url) === item.url && timely(item, eastern.format(now)) &&
-        Date.parse(item.checkedAt) <= now.getTime() && now.getTime() - Date.parse(item.checkedAt) < day)
+        Date.parse(item.checkedAt) <= now.getTime() && now.getTime() - Date.parse(item.checkedAt) < day).slice(0, maxPerSource)
       : stories;
     return rows.map(story => ({ story, stats }));
   });
   const items = [];
   const seen = new Set();
-  for (const { story, stats } of results.sort((a, b) => b.story.date.localeCompare(a.story.date))) {
+  for (const { story, stats } of results.sort((a, b) =>
+    Number(a.stats.unavailable || false) - Number(b.stats.unavailable || false) ||
+    b.story.date.localeCompare(a.story.date))) {
     const keys = identity(story.url, story.title);
     if (keys.some(key => seen.has(key))) {
       stats.duplicates++;
       continue;
     }
+    if (items.length === maxItems) break;
     for (const key of keys) seen.add(key);
     if (!stats.unavailable) stats.verified++;
     items.push(story);
