@@ -4,12 +4,13 @@ const { randomUUID, createHash } = require('node:crypto');
 const { DeskError } = require('./store.js');
 const { eastern, words, identity, timely, storyUrl } = require('./newsRules.js');
 const publishers = require('./newsPublishers.json');
+const { maxItems, generationLimits } = require('./newsCapacity');
+const { coverage } = require('./newsCoverage');
 const originalSources = require('./travelNewsSources.json');
 
 const modes = ['manual', 'draft', 'auto'];
 const categories = ['Flights', 'Travel Alerts', 'Destinations', 'National Parks', 'Travel Deals'];
 const day = 86400000;
-const monthlyLimit = 450;
 const seedKeys = new Set(Object.values(originalSources).flatMap(({ href, actions = [], title }) =>
   [href, ...actions].flatMap(url => identity(url, title))));
 const duplicate = (set, notice) => identity(notice.href, notice.title).some(key => set.has(key));
@@ -73,12 +74,15 @@ function validNotice(n) {
 function scan(snapshot, now) {
   const { generatedAt, items } = snapshot || {};
   const age = now.getTime() - Date.parse(generatedAt);
-  if (snapshot?.version !== 1 || !Array.isArray(items) || items.length > 100 || !(age >= 0 && age < day)) {
+  if (snapshot?.version !== 1 || !Array.isArray(items) || items.length > maxItems || !(age >= 0 && age < day)) {
     return { notices: [], lastScan: null };
   }
   const notices = [];
   const seen = new Set();
+  const unavailable = new Set((Array.isArray(snapshot.sources) ? snapshot.sources : [])
+    .filter(s => s?.unavailable || s?.skipped || s?.httpStatus === 403).map(s => s.id));
   for (const item of items) {
+    if (unavailable.has(item?.publisher)) continue;
     const publisher = publishers.find(p => p.id === item?.publisher);
     // The official ticker can display a cached item during outages. The desk cannot publish from it.
     if (!publisher || item.checkedAt !== generatedAt || typeof item.url !== 'string' ||
@@ -138,7 +142,7 @@ async function dashboard(store, now = new Date()) {
   const state = await store.read();
   const feed = scan(state.snapshot, now);
   return { revision: state.revision, mode: state.mode, configured: configured(),
-    items: state.items.map(({ attempt, ...item }) => item),
+    items: state.items.map(({ attempt, sourceDigest, ...item }) => item),
     notices: available(state, feed.notices), events: state.events, lastScan: feed.lastScan };
 }
 
@@ -160,6 +164,15 @@ function publish(state, item, notices, now, automatic, reviewed = false) {
     state.items.some(other => other.id !== item.id && other.status === 'published' &&
     (words(other.copy.title) === words(item.copy.title) || words(other.copy.summary) === words(item.copy.summary)))) {
     throw new DeskError('Another published report uses this headline or summary.');
+  }
+  if (automatic) {
+    // A different report may have been approved while the writer was running.
+    const recent = coverage(state.items, now, item.id);
+    const { title, category, publisherId } = item.notice;
+    if (recent.matches(title, category, publisherId) || recent.matches(item.copy.title, category, publisherId) ||
+      recent.hasBody(item.sourceDigest) || recent.reused(item.copy)) {
+      throw new DeskError('Possible repeat of an existing story. Check for a material change before publishing.');
+    }
   }
   item.published ||= eastern.format(now);
   item.status = 'published';
@@ -224,14 +237,11 @@ function sensitive(n) {
 
 // One reservation covers both writing and review. No retries or refunds on
 // interruption, failed verification or provider errors. No pricing data.
-async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}) {
+async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}, onDenied = async () => {}) {
+  const denied = new Set();
   if (!configured()) return;
   if ((await store.read()).mode === 'manual') return;
-  const setting = process.env.TRAVEL_NEWS_DAILY_LIMIT ?? '5';
-  if (!/^(?:[1-9]|1[0-7])$/.test(setting)) throw new Error('TRAVEL_NEWS_DAILY_LIMIT must be from 1 to 17');
-  const dailyLimit = Number(setting);
-  // Four regular scans per day. Keep the original 2 per scan at the default of 5.
-  const perScan = Math.ceil(dailyLimit / 4);
+  const { dailyLimit, monthlyLimit, perScan } = generationLimits();
   for (let index = 0; index < perScan; index++) {
     await ensureLease();
     const start = clock();
@@ -242,7 +252,9 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
       const used = state.budget?.date === date ? state.budget.count : 0;
       if (used >= dailyLimit) return;
       const { notices } = scan(state.snapshot, start);
-      const notice = available(state, notices).find(n => !sensitive(n) &&
+      const recent = coverage(state.items, start);
+      const notice = available(state, notices).find(n => !denied.has(n.publisherId) && !sensitive(n) &&
+        !recent.matches(n.title, n.category, n.publisherId) &&
         !state.dismissed?.some(record => record.id === n.id && record.date === n.date) &&
         start.getTime() - Date.parse(n.checkedAt) < 3600000 && Date.parse(date) - Date.parse(n.date) <= 2 * day);
       if (!notice) return;
@@ -252,27 +264,36 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
       item.attempt = randomUUID();
       state.items.unshift(item);
       state.budget = { date, count: used + 1 };
-      job = { notice, attempt: item.attempt, mode: state.mode, modeRevision: state.modeRevision };
+      job = { notice, recent, attempt: item.attempt, mode: state.mode, modeRevision: state.modeRevision };
       return { action: 'start', at: item.updatedAt, id: item.id };
     });
     if (!job) return;
     await ensureLease();
-    const { notice } = job;
+    const { notice, recent } = job;
+    let sourceDigest;
     let copy = null;
     let reason = 'The writer did not finish. Check the source and edit manually.';
     try {
       const result = await writer({ publisher: notice.publisherId, url: notice.href, title: notice.title,
         category: notice.category, date: notice.date, checkedAt: notice.checkedAt },
-      { apiKey: process.env.TRAVEL_NEWS_OPENAI_KEY, model: process.env.TRAVEL_NEWS_MODEL });
-      if (result.copy) copy = validateCopy(result.copy);
+      { apiKey: process.env.TRAVEL_NEWS_OPENAI_KEY, model: process.env.TRAVEL_NEWS_MODEL,
+        related: recent.related, seenBody: digest => {
+          sourceDigest = digest;
+          return recent.hasBody(digest);
+        } });
+      if (result.sourceDenied === true) denied.add(notice.publisherId);
+      else if (result.copy) copy = validateCopy(result.copy);
       if (typeof result.reason === 'string' && (copy || result.reason)) reason = result.reason.slice(0, 240);
     } catch { console.warn('Travel News held an incomplete report', notice.id); }
+
+    if (denied.has(notice.publisherId)) await onDenied(notice.publisherId);
 
     const finalize = async state => {
       const item = state.items.find(entry => entry.id === notice.id && entry.attempt === job.attempt);
       if (!item || item.status !== 'draft') return;
       const now = clock();
       delete item.attempt;
+      if (sourceDigest) item.sourceDigest = sourceDigest;
       item.copy = copy;
       item.aiDrafted = Boolean(copy);
       item.updatedAt = now.toISOString();

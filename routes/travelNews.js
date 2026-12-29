@@ -9,6 +9,7 @@ const { eastern } = require('../travel-news/newsRules');
 function travelNewsRouter(getDatabase) {
   const router = express.Router();
   let cached;
+  let usageCache;
   const store = () => {
     const db = getDatabase();
     if (!db) throw new DeskError('Travel News database unavailable.', 503);
@@ -21,11 +22,25 @@ function travelNewsRouter(getDatabase) {
   });
   // Only the last public projection can be cached. A new revision immediately
   // invalidates it, including a withdrawal. Never cache private desk responses.
-  router.get('/public', async (_req, res, next) => {
+  router.get('/public', async (req, res, next) => {
     try {
       const db = store();
+      const top = await db.head();
       const clock = new Date();
-      const key = ((await db.head())?._id || 0) + ':' + eastern.format(clock);
+      const today = eastern.format(clock);
+      const key = (top?._id || 0) + ':' + today;
+      if (req.query.view === 'usage') {
+        // Share one in-flight read per revision and NY day. A stats failure
+        // must not replace the news cache or turn into zero usage.
+        if (usageCache?.key !== key) usageCache = { key, value: db.usage(top, today) };
+        const entry = usageCache;
+        try {
+          return res.json({ ...await entry.value, asOf: clock.toISOString() });
+        } catch (error) {
+          if (usageCache === entry) usageCache = undefined;
+          throw error;
+        }
+      }
       if (cached?.key !== key) {
         const value = await readPublic(db, clock);
         cached = { key, value };

@@ -9,6 +9,7 @@ const { createStore } = require('./store');
 const { expiry, publicEntry, validNotice, validateCopy } = require('./desk');
 const { eastern, identity, timely, storyUrl } = require('./newsRules');
 const publishers = require('./newsPublishers.json');
+const { maxItems } = require('./newsCapacity');
 
 function check(ok) {
   if (!ok) throw new Error('Legacy data did not pass validation');
@@ -20,7 +21,7 @@ const validId = id => text(id, 75) && /^[a-z0-9-]{1,64}-[a-f0-9]{10}$/.test(id);
 
 function snapshotData(snapshot) {
   check(snapshot.version === 1 && timestamp(snapshot.generatedAt) && Array.isArray(snapshot.sources) &&
-    snapshot.sources.length <= publishers.length && Array.isArray(snapshot.items) && snapshot.items.length <= 100);
+    snapshot.sources.length <= publishers.length && Array.isArray(snapshot.items) && snapshot.items.length <= maxItems);
   const sources = snapshot.sources.map(({ id, failures, unavailable, error }) => {
     check(publishers.some(p => p.id === id));
     return { id, failures: Number.isSafeInteger(failures) ? failures : 0, unavailable: !!unavailable, error: !!error };

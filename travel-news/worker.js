@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { createStore } = require('./store');
 const { collect } = require('./collect-travel-news.cjs');
+const { generationLimits, workerLimits } = require('./newsCapacity');
 const { runDesk } = require('./desk');
 const { writeDraft } = require('./draft-travel-news.cjs');
 const minute = 60_000;
@@ -15,7 +16,9 @@ async function refresh(store, run = collect, ensureLease = async () => {}) {
     throw new Error('No source completed verification');
   }
   await ensureLease();
-  await store.saveSnapshot(result);
+  // Only this process knows its effective PM2 settings. Preserve the public
+  // feed even if the configured limit is invalid (runDesk still fails closed).
+  await store.saveSnapshot(result, workerLimits());
   return result;
 }
 
@@ -31,10 +34,37 @@ async function tick(store, { run = collect, writer = writeDraft, clock = () => n
   let delay = hour;
   try {
     // The API can still serve verified notices if the writer subsequently fails.
-    const result = await refresh(store, run, ensure);
+    let blocked = [];
+    const result = await refresh(store, async ({ previous }) => {
+      const cooldowns = await store.readCooldowns(owner);
+      const scan = await run({ previous, now: clock(), cooldowns });
+      blocked = scan.sources.filter(s => s.httpStatus === 403 && s.retryAt)
+        .map(({ id, stage, retryAt }) => ({ id, stage, retryAt }));
+      if (blocked.length || cooldowns.length) {
+        await ensure();
+        await store.saveCooldowns(owner, clock(), blocked);
+        for (const s of scan.sources.filter(s => s.httpStatus === 403 && !s.skipped)) {
+          console.warn('Travel News HTTP 403', s.id, s.stage, 'retry from', s.retryAt);
+        }
+        for (const old of cooldowns) {
+          if (scan.sources.some(s => s.id === old.id && !s.error && !s.failures)) {
+            console.info('Travel News source scan OK after pause', old.id);
+          }
+        }
+      }
+      return scan;
+    }, ensure);
     console.info('Travel News scan', result.generatedAt, result.items.length, 'notices');
-    await runDesk(writer, store, clock, ensure);
-    if (!result.sources.some(s => s.error)) delay = 6 * hour;
+    await runDesk(writer, store, clock, ensure, async id => {
+      // The article may become inaccessible between collection and the writer's recheck.
+      await ensure();
+      const retryAt = new Date(+clock() + 24 * hour).toISOString();
+      blocked.push({ id, stage: 'page', retryAt });
+      await store.saveCooldowns(owner, clock(), blocked);
+      console.warn('Travel News HTTP 403', id, 'recheck', 'retry from', retryAt);
+    });
+    // Only a failed cycle needs an hourly recovery attempt. A partial outage is isolated.
+    delay = 6 * hour;
     return true;
   } finally {
     await store.renew(owner, clock(), delay, true);
@@ -48,6 +78,13 @@ async function main() {
   }
   if (!/^[\x21-\x7e]{32,}$/.test(process.env.TRAVEL_NEWS_GATEWAY_SECRET || '')) {
     throw new Error('Gateway not configured');
+  }
+  // Report the effective PM2/dotenv setting without printing any other configuration.
+  try {
+    const { dailyLimit, monthlyLimit, perScan } = generationLimits();
+    console.info('Travel News limits', 'daily=' + dailyLimit, 'monthly=' + monthlyLimit, 'perScan=' + perScan);
+  } catch {
+    console.warn('Invalid TRAVEL_NEWS_DAILY_LIMIT. Generation is blocked.');
   }
   const { MongoClient } = require('mongodb');
   const client = new MongoClient(process.env.DB_SERVER, { serverSelectionTimeoutMS: 8000 });
