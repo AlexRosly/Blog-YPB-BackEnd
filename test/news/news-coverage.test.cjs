@@ -28,6 +28,12 @@ async function setup(t, items) {
   return { db, store, change };
 }
 
+async function checkUsage(store, attempts, used) {
+  const usage = await store.usage(await store.head(), '2026-12-29');
+  assert.equal(usage.day.attempts, attempts);
+  assert.equal(usage.day.used, used);
+}
+
 const same = [
   ['delta', 'Delta launches nonstop flights from Boston to Miami'],
   ['mia', 'Miami welcomes new Delta service from Boston'],
@@ -41,14 +47,14 @@ const same = [
   ['schiphol', 'Delta begins flying nonstop between Boston and Miami'],
 ].map(([publisher, title], i) => notice(publisher, title, i));
 
-test('ten publishers, one event, one reservation and one automated story even after restart', async t => {
+test('ten publishers, one event, one attempt and one automated story even after restart', async t => {
   const { db, store } = await setup(t, same);
   let calls = 0;
   const writer = async () => { calls++; return { copy, reason: '' }; };
   await runDesk(writer, store, clock);
   await runDesk(writer, createStore(db), clock);
   assert.equal(calls, 1);
-  assert.equal((await store.read()).budget.count, 1);
+  await checkUsage(store, 1, 1);
   assert.equal((await readPublic(store, now)).published.length, 1);
   assert.equal((await dashboard(store, now)).notices.length, 9); // Available for human comparison.
 });
@@ -63,7 +69,7 @@ test('fixed editorial stories participate without spending a slot; updates and o
   const jobs = [];
   await runDesk(async item => { jobs.push(item.url.slice(-1)); return { reason: 'Offline' }; }, store, clock);
   assert.deepEqual(jobs, ['2', '3', '4']);
-  assert.equal((await store.read()).budget.count, 3);
+  await checkUsage(store, 3, 0);
 });
 
 test('changes to effective dates, amounts, routes and status are distinct; only public context is shared', () => {
@@ -104,6 +110,7 @@ test('recheck the latest edition after a competing publication during review', a
   const state = await store.read();
   assert.match(state.items.find(i => i.status === 'draft').reason, /repeat/);
   assert.equal((await readPublic(store, now)).published.length, 1);
+  await checkUsage(store, 1, 0);
 });
 
 test('changing only the generated title or the intro cannot recycle a previously published report', async t => {
@@ -121,6 +128,7 @@ test('changing only the generated title or the intro cannot recycle a previously
   assert.equal(calls, 3);
   assert.equal((await readPublic(store, now)).published.length, 1);
   assert.equal((await store.read()).items.filter(i => i.reason.includes('repeat')).length, 2);
+  await checkUsage(store, 3, 1);
 });
 
 test('a publisher blocked before reading the source does not claim the event for other publishers', async t => {
@@ -136,4 +144,5 @@ test('a publisher blocked before reading the source does not claim the event for
   const { published } = await readPublic(store, now);
   assert.equal(published.length, 1);
   assert.equal(published[0].story.source.href, same[1].url);
+  await checkUsage(store, 2, 1);
 });

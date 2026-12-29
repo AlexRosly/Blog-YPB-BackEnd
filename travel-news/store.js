@@ -4,7 +4,7 @@ const { eastern } = require('./newsRules.js');
 const { usageReport } = require('./newsUsage.js');
 
 // A journal in one isolated collection. Each edit is ONE insert, including
-// its resulting article version, budget and desk settings. The numeric _id
+// its resulting article version and desk settings. The numeric _id
 // is also the compare-and-swap revision. This works on a standalone MongoDB.
 // No destructive replacement, multi-document transactions or filesystem lock.
 class DeskError extends Error {
@@ -46,17 +46,38 @@ function createStore(db) {
       { sort: { _id: -1 }, projection: { snapshot: 1 } });
     return row?.snapshot || null;
   }
-  // Count reservations, including interrupted and discarded drafts. The desk
-  // displays only 100 recent events. Use the full journal at the same revision
-  // as append(), so parallel workers cannot both reserve the last slot.
-  async function countStarts(revision, month) {
-    return collection.countDocuments({
-      _id: { $gt: 0, $lte: revision },
-      'event.action': 'start',
-      $expr: { $eq: [{ $dateToString: {
-        date: { $toDate: '$event.at' }, format: '%Y-%m', timezone: eastern.resolvedOptions().timeZone,
-      } }, month] },
-    });
+  // Count at the revision we are about to append to. A competing insert
+  // fails the CAS, forcing a new count before publication can be committed.
+  // 'start', 'draft', manual 'publish' and old settings.budget are unrelated.
+  async function publicationCounts(revision, day) {
+    const through = { $gt: 0, $lte: revision };
+    const scan = await collection.findOne({ _id: through, snapshot: { $exists: true } },
+      { sort: { _id: -1 }, projection: { _id: 1 } });
+    if (!scan) throw new DeskError('No saved source scan.', 409);
+    const sum = cond => ({ $sum: { $cond: [cond, 1, 0] } });
+    const [counts] = await collection.aggregate([
+      { $match: { _id: through, 'event.action': 'auto publish' } },
+      { $project: { day: { $dateToString: { date: { $toDate: '$event.at' },
+        format: '%Y-%m-%d', timezone: eastern.resolvedOptions().timeZone } } } },
+      { $group: { _id: null,
+        cycle: sum({ $gt: ['$_id', scan._id] }),
+        day: sum({ $eq: ['$day', day] }),
+        month: sum({ $eq: [{ $substrBytes: ['$day', 0, 7] }, day.slice(0, 7)] }),
+      } },
+      { $project: { _id: 0 } },
+    ]).toArray();
+    return counts || { cycle: 0, day: 0, month: 0 };
+  }
+  // The legacy hold reason alone is not proof of machine ownership. Require
+  // an uninterrupted pair of worker versions in the same editorial mode.
+  async function automatedHold(id, state) {
+    const [held, started] = await collection.find({
+      _id: { $gt: 0, $lte: state.revision }, articleId: id,
+    }, { projection: { 'event.action': 1, 'item.attempt': 1,
+      'settings.modeRevision': 1, 'settings.mode': 1 } }).sort({ _id: -1 }).limit(2).toArray();
+    return held?.event?.action === 'draft' && started?.event?.action === 'start' &&
+      typeof started.item?.attempt === 'string' && [held, started].every(row =>
+        row.settings?.mode === state.mode && row.settings.modeRevision === state.modeRevision);
   }
   function settingsOf(state) {
     const { mode, modeRevision = 0, budget = null, dismissed = [] } = state;
@@ -93,11 +114,14 @@ function createStore(db) {
     const previous = await snapshot(revision);
     if (previous && previous.generatedAt >= next.generatedAt) throw new DeskError('Outdated source refresh.', 409);
     const fields = { snapshot: next };
-    if (limits !== undefined) fields.scanLimits = limits;
+    if (limits !== undefined) {
+      fields.scanLimits = limits;
+      fields.quotaMetric = 'autoPublished';
+    }
     await append(revision, top?.settings || settingsOf({ mode: 'manual' }), fields);
   }
   // Durable single scheduler across PM2 restarts. The lease expires after a
-  // crash. Budget reservations still commit before any external writer call.
+  // crash. An interrupted job is held for review without using a publication.
   async function claim(owner, now, ttl) {
     // Cheap idle check. Only the conditional update below can grant a lease.
     if (await collection.findOne({ _id: 'scheduler', until: { $gt: now } }, { projection: { _id: 1 } })) return false;
@@ -127,6 +151,6 @@ function createStore(db) {
     if (!result.matchedCount) throw new Error('Scheduler lease expired');
   }
   const usage = (top, day) => usageReport(collection, top, day);
-  return { read, change, saveSnapshot, claim, renew, append, head, countStarts, readCooldowns, saveCooldowns, usage };
+  return { read, change, saveSnapshot, claim, renew, append, head, publicationCounts, automatedHold, readCooldowns, saveCooldowns, usage };
 }
 module.exports = { DeskError, createStore };

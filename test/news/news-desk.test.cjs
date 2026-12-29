@@ -56,6 +56,8 @@ test('manual is inert, only trusted notices are eligible, and withdrawal survive
   assert.equal(calls, 0);
   assert.equal((await view()).items[0].status, 'withdrawn');
   assert.deepEqual(await readPublished(store, now), []);
+  assert.deepEqual(await store.publicationCounts((await view()).revision, '2026-12-27'),
+    { day: 0, month: 0, cycle: 0 });
 });
 
 test('auto mode publishes once and exposes neither evidence nor protected state', async t => {
@@ -66,6 +68,8 @@ test('auto mode publishes once and exposes neither evidence nor protected state'
   const d = await view();
   assert.equal(d.items.length, 1);
   assert.equal(d.events[0].action, 'auto publish');
+  assert.deepEqual(await store.publicationCounts(d.revision, '2026-12-27'),
+    { day: 1, month: 1, cycle: 1 });
   assert.equal((await readPublished(store, now))[0].story.autoPublished, true);
   assert.equal((await readPublished(store, now))[0].story.aiDrafted, true);
   assert.doesNotMatch(JSON.stringify(await readPublished(store, now)), /fixture-private|attempt|reason|checkedAt|revision/);
@@ -74,7 +78,7 @@ test('auto mode publishes once and exposes neither evidence nor protected state'
   assert.deepEqual(await readPublished(store, now), []);
 });
 
-test('publication requires explicit success, active auto mode, the same scan and an untouched reservation', async t => {
+test('publication requires explicit success, active auto mode, the same scan and an untouched draft', async t => {
   for (const scenario of ['held', 'rejected', 'manual', 'draft', 'withdraw', 'changed', 'error', 'unknown', 'invalid']) {
     const { store, change, run, view } = await setup(t);
     await change({ action: 'mode', mode: scenario === 'draft' ? 'draft' : 'auto' });
@@ -93,13 +97,15 @@ test('publication requires explicit success, active auto mode, the same scan and
     const state = await view();
     assert.doesNotMatch(JSON.stringify(state), /fixture-private/);
     assert.equal(state.items[0].status, scenario === 'withdraw' ? 'withdrawn' : 'draft');
+    assert.deepEqual(await store.publicationCounts(state.revision, '2026-12-27'),
+      { day: 0, month: 0, cycle: 0 }, scenario);
     if (scenario === 'changed') await assert.rejects(change({ action: 'publish', id: state.items[0].id }), /confirm/);
   }
 });
 
-test('no high-risk automatic stories, old notices or retries beyond five daily attempts', async t => {
+test('draft mode skips high-risk and old notices, processes each eligible notice once and spends no quota', async t => {
   const notices = Array.from({ length: 8 }, (_, i) => ({ ...fresh, title: fresh.title + i, url: fresh.url + i }));
-  const { run, view, change } = await setup(t, [
+  const { run, view, change, store } = await setup(t, [
     { ...fresh, title: 'Storm warning' }, { ...fresh, title: 'Old', date: '2026-12-18', url: fresh.url + 'old' }, ...notices]);
   await change({ action: 'mode', mode: 'draft' });
   let calls = 0;
@@ -109,9 +115,19 @@ test('no high-risk automatic stories, old notices or retries beyond five daily a
     return ready();
   };
   for (let i = 0; i < 5; i++) await run(writer);
-  assert.equal(calls, 5);
-  assert.equal((await view()).items.length, 5);
-  assert.equal((await view()).notices.length, 5);
+  assert.equal(calls, notices.length);
+  const desk = await view();
+  assert.equal(desk.items.length, notices.length);
+  assert.equal(desk.notices.length, 2);
+  assert.ok(desk.items.every(item => item.aiDrafted && item.status === 'draft'));
+  await change({ action: 'mode', mode: 'auto' });
+  await run(writer);
+  assert.equal(calls, notices.length);
+  assert.deepEqual(await readPublished(store, now), []);
+  await change({ action: 'publish', id: desk.items[0].id });
+  assert.equal((await readPublished(store, now))[0].story.autoPublished, false);
+  assert.deepEqual(await store.publicationCounts((await view()).revision, '2026-12-27'),
+    { day: 0, month: 0, cycle: 0 });
 });
 
 test('stale revision, missing keys, malformed copy and concurrent writes fail closed', async t => {

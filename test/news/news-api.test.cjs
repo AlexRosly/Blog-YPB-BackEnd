@@ -49,6 +49,7 @@ test('public API is publication-only, drafts require the gateway, stale commands
   assert.equal((await command({ size: 'a'.repeat(65536) })).status, 413);
   const { data: desk } = await command();
   assert.equal(desk.revision, 1);
+  assert.equal(desk.quotaMetric, 'autoPublished');
   const { id } = desk.notices[0];
   const create = { revision: 1, action: 'create', id };
   assert.equal((await command(create)).status, 200);
@@ -63,6 +64,8 @@ test('public API is publication-only, drafts require the gateway, stale commands
   const published = await view();
   assert.equal(published.published[0].story.id, id);
   assert.equal(published.published[0].details.description, copy.description);
+  assert.deepEqual(await store.publicationCounts(4, published.published[0].story.published),
+    { day: 0, month: 0, cycle: 0 });
   assert.equal((await command({ revision: 4, action: 'withdraw', id })).status, 200);
   assert.equal((await view()).published.length, 0);
   const versions = await db.collection('TravelNews').find({ articleId: id }).sort({ _id: 1 }).toArray();
@@ -115,7 +118,10 @@ test('a concurrent editor or a lost lease cancels the pending automatic publish'
       assert.match((await store.read()).items[0].copy.title, /authenticated editor/);
     }
     assert.deepEqual((await readPublic(store, now)).published, []);
-    assert.equal((await store.read()).budget.count, 1);
+    const state = await store.read();
+    assert.equal(state.events.filter(e => e.action === 'start').length, 1);
+    assert.deepEqual(await store.publicationCounts(state.revision, eastern.format(now)),
+      { day: 0, month: 0, cycle: 0 });
   }
 });
 
@@ -143,6 +149,8 @@ test('a conflicting revision retries only the final save and still respects a la
   assert.equal(result.items[0].copy.title, copy.title);
   assert.equal(result.items[0].status, 'draft');
   assert.equal(result.mode, 'manual');
+  assert.deepEqual(await store.publicationCounts(result.revision, eastern.format(now)),
+    { day: 0, month: 0, cycle: 0 });
 });
 
 test('a shutdown during model review blocks automatic publishing and further generation', async t => {
@@ -155,5 +163,8 @@ test('a shutdown during model review blocks automatic publishing and further gen
   const writer = async () => { stop = true; return { copy, reason: '' }; };
   await assert.rejects(tick(store, { run: async () => data(now), clock: () => now, writer, stopping: () => stop }), /stopping/);
   assert.deepEqual((await readPublic(store, now)).published, []);
-  assert.equal((await store.read()).budget.count, 1);
+  const state = await store.read();
+  assert.equal(state.events.filter(e => e.action === 'start').length, 1);
+  assert.deepEqual(await store.publicationCounts(state.revision, eastern.format(now)),
+    { day: 0, month: 0, cycle: 0 });
 });

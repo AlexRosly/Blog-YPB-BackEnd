@@ -17,7 +17,11 @@ test('private offline import preserves original publication, old drafts and budg
   process.env.TRAVEL_NEWS_MODEL = 'fixture';
   await edit({ revision: 1, action: 'mode', mode: 'auto' }, source, now);
   await runDesk(async () => ({ copy, reason: '' }), source, () => now);
-  const state = { version: 1, ...(await source.read()) };
+  // The importer reads frozen v1 JSON exports, which predate diagnostics and rule versions.
+  const sourceState = await source.read();
+  const state = { ...sourceState, version: 1, budget: { date: '2026-12-27', count: 2 },
+    items: sourceState.items.map(({ diagnostic, rulesVersion, ...row }) => row),
+    events: sourceState.events.map(({ diagnostic, ...event }) => event) };
   assert.equal(state.items.length, 2);
   assert.equal(state.items.filter(i => i.status === 'published').length, 1);
   const rows = plan(state, snapshot, now);
@@ -31,6 +35,7 @@ test('private offline import preserves original publication, old drafts and budg
   assert.deepEqual(current.events, state.events);
   assert.deepEqual(current.budget, state.budget);
   assert.deepEqual(current.items, state.items);
+  assert.deepEqual(await store.publicationCounts(current.revision, '2026-12-27'), { cycle: 0, day: 1, month: 1 });
   assert.deepEqual(await readPublic(store, now), await readPublic(source, now));
   await assert.rejects(importData(db, [{ ...rows[0], articleId: 'changed' }, ...rows.slice(1)], true));
   assert.throws(() => plan({ ...state, items: [...state.items, state.items[0]] }, snapshot, now));

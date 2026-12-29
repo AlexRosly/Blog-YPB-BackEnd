@@ -6,137 +6,210 @@ const { fixture } = require('./mongo.cjs');
 const { createStore } = require('../../travel-news/store.js');
 const { dashboard, edit, readPublic, runDesk } = require('../../travel-news/desk.js');
 const { eastern } = require('../../travel-news/newsRules.js');
+const { generationLimits } = require('../../travel-news/newsCapacity');
 const copy = require('./fixtures/news-copy.cjs');
 const now = new Date('2026-12-31T16:00:00Z');
 process.env.TRAVEL_NEWS_MODEL = 'gpt-6.2-sol';
 process.env.TRAVEL_NEWS_OPENAI_KEY = 'test-only';
 
-async function feed(store, at, size = 20) {
+async function feed(store, at, size = 4) {
   const generatedAt = at.toISOString();
   const date = eastern.format(at);
   const items = Array.from({ length: size }, (_, i) => ({
-    publisher: 'pit', title: 'New flight to Sample Bay ' + date + ' route ' + i,
-    date, url: 'https://blueskypit.com/season/' + date + '/' + i,
+    publisher: 'pit', title: 'New flight to Sample Bay route ' + (+at + i),
+    date, url: 'https://blueskypit.com/season/' + (+at + i),
     category: 'Flights', checkedAt: generatedAt,
   }));
-  await store.saveSnapshot({ version: 1, generatedAt, items, sources: [{ id: 'pit' }] });
+  await store.saveSnapshot({ version: 1, generatedAt, items, sources: [{ id: 'pit' }] }, generationLimits());
 }
 
-async function setup(t, prior = 0, at = now) {
+// Vary each route, summary and body so the production duplicate check stays enabled.
+function approved(notice) {
+  const route = notice.url.split('/').pop();
+  return { reason: '', copy: {
+    ...copy, title: notice.title,
+    summary: 'Passengers on route ' + route + ' can check flight ' + route +
+      ' and gate ' + route + ' before booking route ' + route + ' this summer. The ' + route +
+      ' service leaves from terminal ' + route + ' and connects to train ' + route + ' on the return leg.',
+    sections: copy.sections.map(s => ({ ...s, paragraphs: s.paragraphs.map(p => 'Route ' + route + '. ' + p) })),
+  } };
+}
+
+async function setup(t, prior = 0, at = now, size = 4) {
   const { store, db } = await fixture(t);
-  delete process.env.TRAVEL_NEWS_DAILY_LIMIT;
-  // Older start events may be outside the last 100 displayed entries and
-  // need not have a surviving article or a per-event budget after import.
-  const month = eastern.format(at).slice(0, 7);
+  process.env.TRAVEL_NEWS_DAILY_LIMIT = '50';
+  const day = eastern.format(at);
+  // Legacy events outside dashboard history count even if the article is no longer live.
+  // The legacy attempt budget and additional start records do not block a publication.
   if (prior) {
+    const settings = { mode: 'auto', modeRevision: 1, budget: { day, count: 50 } };
+    const first = Date.parse(day.slice(0, 7) + '-01T12:00:00Z');
     const rows = Array.from({ length: prior }, (_, i) => ({
-      _id: i + 1, settings: { mode: 'manual', modeRevision: 0 },
-      event: { id: 'seed-' + i, action: 'start',
-        at: new Date(Date.parse(month + '-01T12:00:00Z') + Math.floor(i / 50) * 86400000 + i).toISOString() },
+      _id: i + 1, settings, event: { id: 'old-' + i, action: 'auto publish',
+        at: new Date(first + Math.floor(i / 50) * 86400000 + i).toISOString() },
     }));
+    for (let i = 0; i < 110; i++) rows.push({
+      _id: rows.length + 1, settings, event: { id: 'attempt-' + i, action: 'start', at: at.toISOString() },
+    });
     await db.collection('TravelNews').insertMany(rows);
   }
-  await feed(store, at);
+  await feed(store, at, size);
   const change = async command => edit({ ...command, revision: (await store.head())._id }, store, at);
-  await change({ action: 'mode', mode: 'draft' });
-  const count = async () => store.countStarts((await store.head())._id, month);
-  return { store, db, change, count };
+  await change({ action: 'mode', mode: 'auto' });
+  const counts = async (time = at) => store.publicationCounts((await store.head())._id, eastern.format(time));
+  return { store, db, change, counts };
 }
 
-test('failed final slot stays spent after discard, mode change and restart, while manual edits remain possible', async t => {
-  const { store, db, change, count } = await setup(t, 1499);
-  const calls = [];
-  const writer = async () => { calls.push(await count()); throw new Error('offline'); };
+test('rejections, failed calls and fact holds leave the last slot available for a real publication', async t => {
+  const { store, db, change, counts } = await setup(t, 1499, now, 6);
+  let calls = 0;
+  const writer = async notice => {
+    if (++calls === 1) return { reason: 'Insufficient evidence.', stage: 'source', code: 'weak' };
+    if (calls === 2) throw new Error('offline');
+    if (calls === 3) return { copy, reason: 'Unsupported number.', stage: 'facts', code: 'number' };
+    return approved(notice);
+  };
   await runDesk(writer, store, () => now);
-  assert.deepEqual(calls, [1500]);
-  const [item] = (await dashboard(store, now)).items;
-  assert.equal(item.status, 'draft');
-  await change({ action: 'discard', id: item.id });
-  await change({ action: 'mode', mode: 'auto' });
+  assert.equal(calls, 4);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1500 });
+  const { items } = await dashboard(store, now);
+  assert.equal(items.filter(i => i.status === 'draft').length, 3);
+  assert.equal(items.find(i => i.diagnostic?.stage === 'facts').copy.title, copy.title);
+  const [{ story }] = (await readPublic(store, now)).published;
+  assert.equal(story.autoPublished, true);
+  await change({ action: 'withdraw', id: story.id });
+  await change({ action: 'discard', id: items.find(i => !i.copy).id });
   await runDesk(writer, createStore(db), () => now);
-  assert.deepEqual(calls, [1500]);
-  assert.equal(await count(), 1500);
-  const [notice] = (await dashboard(store, now)).notices;
-  await change({ action: 'create', id: notice.id });
-  assert.equal(await count(), 1500);
+  assert.equal(calls, 4);
   assert.deepEqual((await readPublic(store, now)).published, []);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1500 });
+  const usage = await store.usage(await store.head(), eastern.format(now));
+  assert.equal(usage.month.remaining, 0);
+  assert.equal(usage.day.attempts, 114);
+  assert.equal(usage.cycles[0].attempts, 4);
+  assert.equal(usage.cycles[0].used, 1);
 });
 
-test('two schedulers racing for reservation 1500 cannot both reach the writer', async t => {
-  const { store, db, count } = await setup(t, 1499);
+test('an exhausted auto quota permits both draft generation and manual publication', async t => {
+  const { store, change, counts } = await setup(t, 1500);
   let calls = 0;
-  const writer = async () => { calls++; return { copy, reason: '' }; };
-  // Synchronize the two reads to exercise the conflicting revision insert.
-  let arrived = 0;
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  const race = candidate => runDesk(writer, { ...candidate, countStarts: async (...args) => {
-    const n = await candidate.countStarts(...args);
-    if (++arrived === 2) release();
-    await gate;
-    return n;
+  const writer = async notice => { calls++; return approved(notice); };
+  await runDesk(writer, store, () => now);
+  assert.equal(calls, 0);
+  await change({ action: 'mode', mode: 'draft' });
+  await runDesk(writer, store, () => now);
+  assert.equal(calls, 4);
+  const { items } = await dashboard(store, now);
+  await change({ action: 'mode', mode: 'manual' });
+  await change({ action: 'publish', id: items[0].id });
+  const [{ story }] = (await readPublic(store, now)).published;
+  assert.equal(story.aiDrafted, true);
+  assert.equal(story.autoPublished, false);
+  assert.deepEqual(await counts(), { cycle: 0, day: 0, month: 1500 });
+});
+
+test('a concurrent publication can close the last slot before the next model call', async t => {
+  const { store, db, counts } = await setup(t, 0, now, 2);
+  process.env.TRAVEL_NEWS_DAILY_LIMIT = '1';
+  const checks = [];
+  await runDesk(async (_notice, { beforeModel }) => {
+    checks.push(await beforeModel());
+    await runDesk(approved, createStore(db), () => now);
+    checks.push(await beforeModel());
+    return { reason: 'No slot left.' };
+  }, store, () => now);
+  assert.deepEqual(checks, [true, false]);
+  assert.equal((await readPublic(store, now)).published.length, 1);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1 });
+});
+
+test('CAS race for slot 1500 keeps the losing draft without a second call', { timeout: 15000 }, async t => {
+  const { store, db, counts } = await setup(t, 1499, now, 2);
+  const jobs = [];
+  let launchSecond, bothStarted, release;
+  const first = new Promise(resolve => { launchSecond = resolve; });
+  const ready = new Promise(resolve => { bothStarted = resolve; });
+  const commit = new Promise(resolve => { release = resolve; });
+  const writer = async notice => {
+    jobs.push(notice.url);
+    if (jobs.length === 1) launchSecond();
+    if (jobs.length === 2) bothStarted();
+    await ready;
+    return approved(notice);
+  };
+  // Both finalizers must read the same revision and quota before either may append.
+  const revisions = [];
+  const race = candidate => runDesk(writer, { ...candidate, publicationCounts: async (revision, day) => {
+    const result = await candidate.publicationCounts(revision, day);
+    if (jobs.length === 2) {
+      revisions.push(revision);
+      if (revisions.length === 2) release();
+      await commit;
+    }
+    return result;
   } }, () => now);
-  const outcomes = await Promise.allSettled([race(store), race(createStore(db))]);
-  assert.equal(outcomes.filter(r => r.status === 'fulfilled').length, 1);
-  assert.equal(outcomes.find(r => r.status === 'rejected').reason.status, 409);
-  assert.equal(calls, 1);
-  assert.equal(await count(), 1500);
+  const one = race(store);
+  await first;
+  await Promise.all([one, race(createStore(db))]);
+  assert.equal(jobs.length, 2);
+  assert.equal(new Set(jobs).size, 2);
+  assert.equal(revisions[0], revisions[1]);
+  assert.equal(revisions[2], revisions[0] + 1);
+  assert.equal((await readPublic(store, now)).published.length, 1);
+  const held = (await dashboard(store, now)).items.find(item => item.status === 'draft');
+  assert.ok(held.copy);
+  assert.equal(held.diagnostic.code, 'quota');
+  assert.match(held.reason, /Monthly/);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1500 });
 });
 
-test('a stop between reservation and writing does not give the slot back', async t => {
-  const { store, count } = await setup(t, 1499);
-  let calls = 0;
+test('an interrupted start is durable, does not spend a slot and is not resubmitted on restart', async t => {
+  const { store, db, counts } = await setup(t, 1499);
+  const calls = [];
   let checks = 0;
-  const writer = async () => { calls++; };
+  const writer = async notice => { calls.push(notice.url); return approved(notice); };
   await assert.rejects(runDesk(writer, store, () => now, async () => {
     if (++checks === 2) throw new Error('stop');
   }), /stop/);
-  await runDesk(writer, store, () => now);
-  assert.equal(calls, 0);
-  assert.equal(await count(), 1500);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await counts(), { cycle: 0, day: 0, month: 1499 });
+  const [interrupted] = (await dashboard(store, now)).items;
+  await runDesk(writer, createStore(db), () => now);
+  assert.equal(calls.length, 1);
+  assert.notEqual(calls[0], interrupted.notice.href);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1500 });
 });
 
 for (const midnight of ['2027-01-01T05:00:00Z', '2027-07-01T04:00:00Z']) {
   test('monthly limit rolls over at New York midnight ' + midnight, async t => {
     const after = new Date(midnight);
     const before = new Date(+after - 1);
-    const { store, db, count } = await setup(t, 1499, before);
+    const { store, db, counts } = await setup(t, 1499, before, 2);
     let calls = 0;
-    const writer = async () => { calls++; return { copy, reason: '' }; };
+    const writer = async notice => { calls++; return approved(notice); };
     await runDesk(writer, store, () => before);
     assert.equal(calls, 1);
-    assert.equal(await count(), 1500);
-    await feed(store, after);
+    assert.equal((await counts()).month, 1500);
     await runDesk(writer, createStore(db), () => after);
-    assert.equal(calls, 3);
-    assert.equal(await count(), 1500);
-    assert.equal(await store.countStarts((await store.head())._id, eastern.format(after).slice(0, 7)), 2);
-    assert.equal((await store.read()).budget.count, 2);
+    assert.equal(calls, 2);
+    assert.equal((await counts()).month, 1500);
+    assert.deepEqual(await counts(after), { cycle: 2, month: 1, day: 1 });
   });
 }
 
-test('daily pace is independent of the shared monthly limit and resets the next day', async t => {
-  const { store, count } = await setup(t);
-  let calls = 0;
-  const writer = async () => { calls++; return { copy, reason: '' }; };
-  process.env.TRAVEL_NEWS_DAILY_LIMIT = '1';
-  await runDesk(writer, store, () => now);
-  await runDesk(writer, store, () => now);
-  assert.equal(calls, 1);
-  process.env.TRAVEL_NEWS_DAILY_LIMIT = '17';
-  for (const expected of [6, 11, 16, 17, 17]) {
-    await runDesk(writer, store, () => now);
-    assert.equal(calls, expected);
-  }
-  assert.equal(await count(), 17);
-  const next = new Date(+now + 86400000);
-  await feed(store, next);
-  await runDesk(writer, store, () => next);
-  assert.equal(calls, 22);
+test('a job spanning midnight is charged on its publication date, not its start date', async t => {
+  const after = new Date('2027-01-01T05:00:00Z');
+  const before = new Date(+after - 1);
+  const { store, counts } = await setup(t, 1499, before, 1);
+  let time = before;
+  await runDesk(async notice => { time = after; return approved(notice); }, store, () => time);
+  assert.equal((await counts()).month, 1499);
+  assert.deepEqual(await counts(after), { cycle: 1, month: 1, day: 1 });
+  assert.equal((await readPublic(store, after)).published[0].story.published, '2027-01-01');
 });
 
 test('invalid daily limit blocks generation, and manual mode remains inert', async t => {
-  const { store, change, count } = await setup(t);
+  const { store, change, counts } = await setup(t);
   let calls = 0;
   const writer = async () => { calls++; };
   for (const value of ['0', '', '-1', '5.1', '1e1', '51', '500', '050', ' 50', '50 ', 'NaN']) {
@@ -146,39 +219,36 @@ test('invalid daily limit blocks generation, and manual mode remains inert', asy
   await change({ action: 'mode', mode: 'manual' });
   await runDesk(writer, store, () => now);
   assert.equal(calls, 0);
-  assert.equal(await count(), 0);
+  assert.deepEqual(await counts(), { cycle: 0, day: 0, month: 0 });
 });
 
-test('50/day allows at most 13 per scan, keeps a prior reservation, and resets on the next New York day', async t => {
+test('13 per snapshot and 50 per New York day persist across restarts and a limit change', async t => {
   const at = new Date('2026-12-29T16:00:00Z');
-  const { store, db, count } = await setup(t, 0, at);
-  const calls = [];
-  const writer = async notice => {
-    calls.push(notice.url);
-    return { reason: 'Fixture withheld' };
-  };
-  // One start made under the previous setting must still count after the raise.
+  const { store, db, counts } = await setup(t, 0, at, 14);
+  let calls = 0;
+  const writer = async notice => { calls++; return approved(notice); };
+  const run = time => runDesk(writer, createStore(db), () => time);
   process.env.TRAVEL_NEWS_DAILY_LIMIT = '1';
-  await runDesk(writer, store, () => at);
+  await run(at);
+  assert.equal(calls, 1);
   process.env.TRAVEL_NEWS_DAILY_LIMIT = '50';
-  const start = new Date(+at + 1);
-  await feed(store, start, 56);
-  for (const expected of [14, 27, 40, 50, 50]) {
-    await runDesk(writer, createStore(db), () => start);
-    assert.equal(calls.length, expected);
-    assert.equal(await count(), expected);
+  for (const [i, total] of [13, 26, 39, 50, 50].entries()) {
+    const time = new Date(+at + i * 60000);
+    if (i) await feed(store, time, 14);
+    await run(time);
+    await run(time); // A restart cannot create a new cycle.
+    assert.equal(calls, total);
+    assert.deepEqual(await counts(), { day: total, month: total, cycle: [13, 13, 13, 11, 0][i] });
+    assert.equal((await readPublic(store, time)).published.length, total);
   }
-  assert.equal(new Set(calls).size, 50);
   const tomorrow = new Date('2026-12-30T05:00:00Z');
-  await feed(store, tomorrow);
-  await runDesk(writer, store, () => tomorrow);
-  assert.equal(calls.length, 63);
-  assert.equal((await store.read()).budget.count, 13);
-  assert.equal(await count(), 63);
+  await feed(store, tomorrow, 14);
+  await run(tomorrow);
+  assert.equal(calls, 63);
+  assert.deepEqual(await counts(tomorrow), { day: 13, month: 63, cycle: 13 });
 });
 
 test('each valid setting has a fixed month cap and a bounded four-scan pace', () => {
-  const { generationLimits } = require('../../travel-news/newsCapacity');
   delete process.env.TRAVEL_NEWS_DAILY_LIMIT;
   assert.equal(generationLimits().dailyLimit, 5);
   for (let dailyLimit = 1; dailyLimit <= 50; dailyLimit++) {
@@ -187,20 +257,15 @@ test('each valid setting has a fixed month cap and a bounded four-scan pace', ()
   }
 });
 
-test('50th reservation may publish, while another new notice cannot start on the same day', async t => {
-  const { store, db, change } = await setup(t);
-  process.env.TRAVEL_NEWS_DAILY_LIMIT = '50';
-  await change({ action: 'mode', mode: 'auto' });
-  const at = new Date(+now + 1);
-  await feed(store, at, 52);
+test('withheld attempts do not block later stories, repeated technical failures stop the loop', async t => {
+  const { store, counts } = await setup(t, 0, now, 21);
   let calls = 0;
-  const writer = async () => ++calls === 50 ? { copy, reason: '' } : { reason: 'No verified article' };
-  for (const expected of [13, 26, 39, 50, 50]) {
-    await runDesk(writer, createStore(db), () => at);
-    assert.equal(calls, expected);
-  }
-  const result = await readPublic(store, at);
-  assert.equal(result.published.length, 1);
-  assert.equal(result.published[0].story.autoPublished, true);
-  assert.equal((await store.read()).budget.count, 50);
+  await runDesk(async notice => {
+    if (++calls <= 14) return { reason: 'No evidence.' };
+    if (calls === 15) return approved(notice);
+    throw new Error('offline');
+  }, store, () => now);
+  assert.equal(calls, 18);
+  assert.deepEqual(await counts(), { cycle: 1, day: 1, month: 1 });
+  assert.equal((await dashboard(store, now)).notices.length, 3);
 });
