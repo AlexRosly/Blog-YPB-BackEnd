@@ -4,6 +4,7 @@ const express = require('express');
 const { timingSafeEqual } = require('node:crypto');
 const { DeskError, createStore } = require('../travel-news/store');
 const { readPublic, dashboard, edit } = require('../travel-news/desk');
+const { readAsset } = require('../travel-news/newsPhotoAssets');
 const { eastern } = require('../travel-news/newsRules');
 
 function travelNewsRouter(getDatabase) {
@@ -44,6 +45,18 @@ function travelNewsRouter(getDatabase) {
       if (cached?.key !== key) {
         const value = await readPublic(db, clock);
         cached = { key, value };
+      }
+      // Re-use the existing public Nginx location. A guessed hash is never
+      // enough to retrieve an orphan asset or a withdrawn article's image.
+      if (req.query.view === 'photo') {
+        const { id, width } = req.query;
+        if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) || !['768', '1200'].includes(width) ||
+          !cached.value.published.some(entry => entry.story.photo.src === '/travel-news/photos/' + id + '.webp')) {
+          return res.status(404).end();
+        }
+        const buffer = await readAsset(getDatabase(), id, width);
+        if (!buffer) return res.status(404).end();
+        return res.set('X-Content-Type-Options', 'nosniff').type('image/webp').send(buffer);
       }
       res.json(cached.value);
     } catch (error) { next(error); }

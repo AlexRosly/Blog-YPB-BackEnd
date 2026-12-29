@@ -22,7 +22,7 @@ async function refresh(store, run = collect, ensureLease = async () => {}) {
   return result;
 }
 
-async function tick(store, { run = collect, writer = writeDraft, clock = () => new Date(), stopping = () => false } = {}) {
+async function tick(store, { run = collect, writer = writeDraft, photos, clock = () => new Date(), stopping = () => false } = {}) {
   const owner = randomUUID();
   const ttl = 15 * minute;
   if (!await store.claim(owner, clock(), ttl)) return false;
@@ -65,6 +65,15 @@ async function tick(store, { run = collect, writer = writeDraft, clock = () => n
     });
     // Only a failed cycle needs an hourly recovery attempt. A partial outage is isolated.
     delay = 6 * hour;
+    // Publish first. A photo outage cannot turn a successful collection into
+    // a failed cycle, trigger a second writing pass, or hide an article.
+    if (photos && !stopping()) {
+      try {
+        await ensure();
+        const report = await photos({ ensure, clock, blocked: blocked.map(entry => entry.id) });
+        if (report.checked) console.info('Travel News photos', report);
+      } catch { console.warn('Travel News photos deferred. News publication is unaffected.'); }
+    }
     return true;
   } finally {
     await store.renew(owner, clock(), delay, true);
@@ -103,7 +112,9 @@ async function main() {
   process.once('SIGTERM', stop);
   const cycle = async () => {
     timer = undefined;
-    try { await tick(store, { stopping: () => stopping }); }
+    const photos = process.env.TRAVEL_NEWS_PHOTOS_ENABLED === 'false' ? undefined :
+      options => require('./newsPhotos').enrichPublished(client.db(), options);
+    try { await tick(store, { stopping: () => stopping, photos }); }
     catch { console.error('Travel News update incomplete. Check sources, database and configuration.'); }
     if (stopping) await client.close();
     else timer = setTimeout(cycle, minute);

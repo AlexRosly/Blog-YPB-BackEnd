@@ -1,0 +1,38 @@
+[
+  {
+    "article": "https://kingcountymetro.blog/2026/12/28/vashon-will-return-to-seven-day-a-week-water-taxi-service-in-spring-2027/",
+    "subject": "Vashon Water Taxi",
+    "id": "e18894d568ec2d8dcbad539941d2ae21528b5d42511f3a2e80d7523da331a12a",
+    "checkedOn": "2026-12-29",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/5/5e/MV_Sally_Fox_from_Pier_50_%282026-04-12%29.jpg",
+    "originalSha256": "1f373cb94ae552a9a637ed49aa672ed00a3418a9126fe2a8b72a2ed5378938c1",
+    "photo": {
+      "provider": "commons",
+      "href": "https://commons.wikimedia.org/wiki/File:MV_Sally_Fox_from_Pier_50_(2026-04-12).jpg",
+      "title": "MV Sally Fox from Pier 50 (2026-04-12)",
+      "credit": "Dudhhr",
+      "caption": "The MV Sally Fox at Pier 50 in Seattle on April 12, 2026.",
+      "alt": "The white and blue King County Water Taxi moored at Seattle’s Pier 50.",
+      "license": "CC BY-SA 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
+    }
+  },
+  {
+    "article": "https://newsroom.hyatt.com/2026_12_29_Hyatt_Regency_Penang_Opens_In_Northern_Peninsular_Of_Malaysia",
+    "subject": "Hyatt Regency Penang",
+    "id": "f412a04898bd5245d55112ee249fdff4e20fac9da47029475971132c41f69df5",
+    "checkedOn": "2026-12-29",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/3/33/The_Waterfront_Shoppes_glass_facade_and_Light_Promenade_in_Gelugor_%28261108%29.jpg",
+    "originalSha256": "209520e27f4ef1eb5ec08785131dca356159e170d0d9495679eded18fee72e48",
+    "photo": {
+      "provider": "commons",
+      "href": "https://commons.wikimedia.org/wiki/File:The_Waterfront_Shoppes_glass_facade_and_Light_Promenade_in_Gelugor_(261108).jpg",
+      "title": "The Waterfront Shoppes glass facade and Light Promenade in Gelugor (261108)",
+      "credit": "*angys*",
+      "caption": "Light Promenade beside The Waterfront Shoppes in Gelugor, Penang, in November 2026.",
+      "alt": "A walkway curves along the water past the glass facade of The Waterfront Shoppes in Penang.",
+      "license": "CC BY-SA 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
+    }
+  }
+]
