@@ -141,7 +141,7 @@ function publishedStories(state, now) {
 async function dashboard(store, now = new Date()) {
   const state = await store.read();
   const feed = scan(state.snapshot, now);
-  return { revision: state.revision, mode: state.mode, configured: configured(),
+  return { revision: state.revision, quotaMetric: 'autoPublished', mode: state.mode, configured: configured(),
     items: state.items.map(({ attempt, sourceDigest, ...item }) => item),
     notices: available(state, feed.notices), events: state.events, lastScan: feed.lastScan };
 }
@@ -224,6 +224,7 @@ async function edit(command, store, now = new Date()) {
       } else throw new DeskError('Unknown action.');
       item.updatedAt = at;
       delete item.attempt;
+      delete item.diagnostic;
     }
     return { action, id, at };
   });
@@ -235,86 +236,183 @@ function sensitive(n) {
     /\b(emergency|evacuat\w*|fatal\w*|death|injur\w*|warnings?|hurricane|wildfires?|flood\w*|shooting|visas?|advisory|advisories|ground stop|safety)\b/i.test(n.title);
 }
 
-// One reservation covers both writing and review. No retries or refunds on
-// interruption, failed verification or provider errors. No pricing data.
+// Only reprocess holds associated with a specific parser or fact-check fix.
+// A rule change must be explicit. A new scan alone never retries a rejection.
+const rulesVersion = 2;
+function fixApplies(item, notice) {
+  if (!item || item.status !== 'draft' || item.attempt || item.published || item.autoPublished ||
+    item.diagnostic?.retry || (item.rulesVersion || 1) >= rulesVersion ||
+    item.notice.checkedAt >= notice.checkedAt ||
+    !['id', 'date', 'href', 'title', 'category', 'publisherId'].every(k => item.notice[k] === notice[k])) return false;
+  const weak = item.reason === 'Insufficient evidence or practical value for travelers.';
+  const facts = item.reason === 'Check unsupported facts, figures or restrictions.';
+  return (weak && !item.copy && !item.sourceDigest && !item.aiDrafted) ||
+    (facts && !!item.copy && item.aiDrafted && !!item.sourceDigest);
+}
+
+function timelyForAutomation(n, now) {
+  const age = +now - Date.parse(n.checkedAt);
+  const days = Date.parse(eastern.format(now)) - Date.parse(n.date);
+  return age >= 0 && age < 3600000 && days >= 0 && days <= 2 * day && !sensitive(n);
+}
+
+async function candidate(state, store, now, denied, visited) {
+  const { notices } = scan(state.snapshot, now);
+  const eligible = notices.filter(n => !visited.has(n.id) && !denied.has(n.publisherId) &&
+    timelyForAutomation(n, now) && !state.dismissed?.some(r => r.id === n.id && r.date === n.date));
+  const byId = new Map(state.items.map(item => [item.id, item]));
+  for (const notice of eligible) {
+    const held = byId.get(notice.id);
+    if (!fixApplies(held, notice) || !await store.automatedHold(held.id, state)) continue;
+    const recent = coverage(state.items, now, held.id);
+    if (!recent.matches(notice.title, notice.category, notice.publisherId) &&
+      available({ items: state.items.filter(row => row.id !== held.id) }, [notice]).length) {
+      return { notice, recent, held };
+    }
+  }
+  const recent = coverage(state.items, now);
+  const notice = available(state, eligible).find(n => !recent.matches(n.title, n.category, n.publisherId));
+  return notice ? { notice, recent } : null;
+}
+
+async function quotaBlock(store, state, now, limits) {
+  const counts = await store.publicationCounts(state.revision, eastern.format(now));
+  if (counts.month >= limits.monthlyLimit) return 'Monthly auto-publication limit reached.';
+  if (counts.day >= limits.dailyLimit) return 'Daily auto-publication limit reached.';
+  if (counts.cycle >= limits.perScan) return 'Auto-publication limit for this source scan reached.';
+  return '';
+}
+
+function activeJob(state, job, now) {
+  const n = job.notice;
+  return job.mode === state.mode && job.modeRevision === state.modeRevision &&
+    state.snapshot?.generatedAt === n.checkedAt && timelyForAutomation(n, now) &&
+    state.items.some(i => i.id === n.id && i.attempt === job.attempt && i.status === 'draft');
+}
+
+// One durable start per distinct eligible notice. Publication quota is
+// consumed only by the journal insert that also makes the story public.
 async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}, onDenied = async () => {}) {
   const denied = new Set();
+  const visited = new Set();
   if (!configured()) return;
-  if ((await store.read()).mode === 'manual') return;
-  const { dailyLimit, monthlyLimit, perScan } = generationLimits();
-  for (let index = 0; index < perScan; index++) {
+  const initial = await store.read();
+  if (initial.mode === 'manual') return;
+  const limits = generationLimits();
+  let technicalFailures = 0;
+  while (visited.size < maxItems) {
     await ensureLease();
-    const start = clock();
-    const date = eastern.format(start);
     let job;
     await store.change(async state => {
-      if (state.mode === 'manual') return;
-      const used = state.budget?.date === date ? state.budget.count : 0;
-      if (used >= dailyLimit) return;
-      const { notices } = scan(state.snapshot, start);
-      const recent = coverage(state.items, start);
-      const notice = available(state, notices).find(n => !denied.has(n.publisherId) && !sensitive(n) &&
-        !recent.matches(n.title, n.category, n.publisherId) &&
-        !state.dismissed?.some(record => record.id === n.id && record.date === n.date) &&
-        start.getTime() - Date.parse(n.checkedAt) < 3600000 && Date.parse(date) - Date.parse(n.date) <= 2 * day);
-      if (!notice) return;
-      if (await store.countStarts(state.revision, date.slice(0, 7)) >= monthlyLimit) return;
-      const item = draft(notice, start.toISOString());
-      item.reason = 'Writing or interrupted. Automatic publication requires a successful review.';
+      const start = clock();
+      if (state.mode !== initial.mode || state.modeRevision !== initial.modeRevision ||
+        state.snapshot?.generatedAt !== initial.snapshot?.generatedAt) return;
+      const selected = await candidate(state, store, start, denied, visited);
+      if (!selected || (state.mode === 'auto' && await quotaBlock(store, state, start, limits))) return;
+      const { notice, recent, held } = selected;
+      const at = start.toISOString();
+      const item = held || draft(notice, at);
+      if (!held) state.items.unshift(item);
+      item.updatedAt = at;
+      item.notice = notice;
+      item.rulesVersion = rulesVersion;
+      item.diagnostic = { stage: 'processing', code: 'started', retry: !!held };
+      item.reason = 'Processing or interrupted. A completed independent review is required.';
       item.attempt = randomUUID();
-      state.items.unshift(item);
-      state.budget = { date, count: used + 1 };
-      job = { notice, recent, attempt: item.attempt, mode: state.mode, modeRevision: state.modeRevision };
-      return { action: 'start', at: item.updatedAt, id: item.id };
+      job = { notice, recent, attempt: item.attempt, mode: state.mode, modeRevision: state.modeRevision,
+        retry: !!held, existingCopy: held?.copy || null };
+      return { action: 'start', at, id: item.id };
     });
     if (!job) return;
-    await ensureLease();
     const { notice, recent } = job;
+    visited.add(notice.id);
+    await ensureLease();
     let sourceDigest;
     let copy = null;
-    let reason = 'The writer did not finish. Check the source and edit manually.';
+    let reason = 'The writer returned no approved report.';
+    let stage = 'writer';
+    let code = 'no_report';
+    let technical = false;
+    let stop = false;
     try {
       const result = await writer({ publisher: notice.publisherId, url: notice.href, title: notice.title,
         category: notice.category, date: notice.date, checkedAt: notice.checkedAt },
       { apiKey: process.env.TRAVEL_NEWS_OPENAI_KEY, model: process.env.TRAVEL_NEWS_MODEL,
-        related: recent.related, seenBody: digest => {
+        existingCopy: job.existingCopy, related: recent.related, seenBody: digest => {
           sourceDigest = digest;
           return recent.hasBody(digest);
+        },
+        beforeModel: async pendingCopy => {
+          await ensureLease();
+          const current = await store.read();
+          const now = clock();
+          if (!activeJob(current, job, now)) return false;
+          const live = coverage(current.items, now, notice.id);
+          if (live.hasBody(sourceDigest) || live.matches(notice.title, notice.category, notice.publisherId)) return false;
+          if (pendingCopy && (live.matches(pendingCopy.title, notice.category, notice.publisherId) ||
+            live.reused(pendingCopy))) return false;
+          return current.mode !== 'auto' || !await quotaBlock(store, current, now, limits);
         } });
       if (result.sourceDenied === true) denied.add(notice.publisherId);
       else if (result.copy) copy = validateCopy(result.copy);
       if (typeof result.reason === 'string' && (copy || result.reason)) reason = result.reason.slice(0, 240);
-    } catch { console.warn('Travel News held an incomplete report', notice.id); }
-
+      stage = result.stage || stage;
+      code = result.code || code;
+      technical = !!result.technical;
+      stop = !!result.stop;
+    } catch (error) {
+      if (error instanceof DeskError) {
+        reason = error.message;
+        code = 'invalid_copy';
+      } else {
+        technical = true;
+        reason = 'Processing interrupted before a verified article was returned.';
+        code = 'processing_error';
+      }
+    }
     if (denied.has(notice.publisherId)) await onDenied(notice.publisherId);
 
     const finalize = async state => {
       const item = state.items.find(entry => entry.id === notice.id && entry.attempt === job.attempt);
       if (!item || item.status !== 'draft') return;
       const now = clock();
+      const active = activeJob(state, job, now);
       delete item.attempt;
       if (sourceDigest) item.sourceDigest = sourceDigest;
-      item.copy = copy;
-      item.aiDrafted = Boolean(copy);
+      // A failed retry cannot erase an earlier draft or authorize its publication.
+      item.copy = copy || job.existingCopy;
+      item.aiDrafted = Boolean(item.copy);
       item.updatedAt = now.toISOString();
       item.reason = reason;
-      if (copy && !reason && job.mode === 'auto' && state.mode === 'auto' &&
-        state.modeRevision === job.modeRevision && eastern.format(now) === date &&
-        now.getTime() - Date.parse(notice.checkedAt) < 3600000) {
-        const feed = scan(state.snapshot, now);
-        if (feed.lastScan === notice.checkedAt) {
-          try { publish(state, item, feed.notices, now, true); }
-          catch (error) {
-            if (!(error instanceof DeskError)) throw error;
-            item.reason = error.message;
+      let diagnostic = { stage, code, retry: job.retry };
+      if (copy && !reason) {
+        diagnostic = { stage: 'publication', code: 'ready', retry: job.retry };
+        if (!active) {
+          item.reason = 'Mode or source scan changed, or verification expired. Review the draft manually.';
+          diagnostic.code = 'job_changed';
+        } else if (job.mode === 'auto') {
+          item.reason = await quotaBlock(store, state, now, limits);
+          if (item.reason) diagnostic.code = 'quota';
+          else {
+            try { publish(state, item, scan(state.snapshot, now).notices, now, true); }
+            catch (error) {
+              if (!(error instanceof DeskError)) throw error;
+              item.reason = error.message;
+              diagnostic.code = 'publication_check';
+            }
           }
-        }
+        } else item.reason = 'Ready for editorial review.';
       }
-      if (item.status === 'draft' && !item.reason) item.reason = 'Ready for editorial review.';
-      return { at: item.updatedAt, id: item.id, action: item.status === 'published' ? 'auto publish' : 'draft' };
+      if (item.status === 'published') {
+        delete item.diagnostic;
+        return { at: item.updatedAt, id: item.id, action: 'auto publish',
+          ...(job.retry && { diagnostic: { stage: 'publication', code: 'published', retry: true,
+            reason: 'Rechecked and published after a rule fix.' } }) };
+      }
+      item.diagnostic = diagnostic;
+      return { at: item.updatedAt, id: item.id, action: 'draft', diagnostic: { ...diagnostic, reason: item.reason } };
     };
-    // An unrelated write may win the revision during review. Retry the local
-    // comparison only. Never call the paid writer twice or replace an edit.
+    // Recheck only the database decision after a conflict, never a paid request.
     for (let retry = 0; ; retry++) {
       await ensureLease();
       try {
@@ -324,6 +422,8 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
         if (!(error instanceof DeskError) || error.status !== 409 || retry >= 2) throw error;
       }
     }
+    technicalFailures = technical ? technicalFailures + 1 : 0;
+    if (stop || technicalFailures >= 3) return;
   }
 }
 

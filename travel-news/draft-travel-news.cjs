@@ -1,15 +1,33 @@
 // Private worker only. Body text and review evidence live for one attempt and are never saved.
 const { createHash } = require('node:crypto');
-const { JSDOM, VirtualConsole } = require('jsdom');
-const { sources, storyUrl, verifyPage, classify, headlineSelector } = require('./travel-news-sources.cjs');
+const { extractArticle } = require('./newsSourceText.js');
+const { checkFacts } = require('./newsFacts.js');
+const { sources, storyUrl, verifyPage, classify } = require('./travel-news-sources.cjs');
 const { request } = require('./collect-travel-news.cjs');
 const { clean, words, eastern, timely } = require('./newsRules.js');
 const { validateCopy } = require('./desk.js');
+const { DeskError } = require('./store.js');
 
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const string = { type: 'string' };
 const list = items => ({ type: 'array', items });
-const draft = object({ copy: { anyOf: [{ type: 'null' }, object({
+const field = { type: 'string', enum: ['none', 'title', 'summary', 'country', 'description',
+  'section 1', 'section 2', 'section 3', 'section 4'] };
+const issues = {
+  timing: 'Verify the date, time and operating days.',
+  route: 'Verify service, direction and terminals.',
+  terms: 'Check eligibility, applicable restrictions and exceptions.',
+  price: 'Verify amount, currency and fare basis.',
+  status: 'Check whether the change is confirmed and still applies.',
+  attribution: 'Verify the named party or location.',
+  relevance: 'No concrete trip-planning consequence was established.',
+  wording: 'Inspect originality and promotional wording.',
+  duplicate: 'This event may already be covered.',
+  risk: 'Sensitive or unsafe material requires editorial review.',
+  other: 'Review the underlying evidence manually.',
+};
+const issue = { type: 'string', enum: ['none', ...Object.keys(issues)] };
+const draft = object({ issue, copy: { anyOf: [{ type: 'null' }, object({
   title: string, country: string, summary: string, description: string,
   sections: list(object({ heading: string, paragraphs: list(string) })),
 })] } });
@@ -23,6 +41,7 @@ const holds = {
   weak: 'Insufficient evidence or practical value for travelers.',
 };
 const review = object({
+  issue, field,
   decision: { type: 'string', enum: ['supported', ...Object.keys(holds)] },
   evidence: list(string),
 });
@@ -38,6 +57,10 @@ a changed start date, price, eligibility, route, reopening or cancellation. Dist
 const writer = `Write an original English travel report for US travelers planning a trip. ${boundary}
 Return null copy if this event was already covered without a material change. For an update lead with the change.
 Return null copy for thin, irrelevant, risky or ambiguous material, or when terms or dates are unclear.
+Use issue none with a draft. With null copy identify the main issue preventing coverage.
+Preserve the precision of the source. Use weekend service if the exact operating days are unstated.
+Never infer a departure time or terminal for a different day, season or direction. Retain age thresholds,
+fare basis and booking versus travel periods. Omit nonessential uncertain details instead of guessing.
 Explain the specific change, who is affected and what to check or do before booking. Preserve qualifications,
 effective dates and restrictions. Distinguish proposals from confirmed service. Use clear, attributed prose.
 No unsupported claims, extra facts, quotations, copied passages, marketing, URLs, HTML, markdown, byline or metadata.
@@ -53,81 +76,11 @@ claims, omitted restrictions, inconsistent times, prices, currency, dates, route
 Reject alerts, emergencies, health, safety, immigration, legal or other sensitive advice, proposed service presented
 as confirmed, and expired offers. Reject copying, boilerplate, promotional language or a lack of practical value to US
 travelers. Require plain English and a concrete trip-planning action. If unsure, reject.
+Accept equivalent wording only when scope and meaning are unchanged. Check times against direction and
+operating days, each price against passenger type, and all deadlines against the relevant action.
+For rejection identify the specific issue and affected field. Use none for both on success.
 Only if every check passes, return supported and give one distinct verbatim fragment of 4 to 10 words
 from the announcement body per section in order as evidence. On rejection use the closest reason and empty evidence.`;
-
-// Accept only King County's simple, rectangular departure timetable. Keep each time
-// associated with its own direction. Other tables still require editorial review.
-function departureTimes(root) {
-  for (const table of root.querySelectorAll('table')) {
-    if (!table.matches('table.tablepress') || table.querySelector('table,[rowspan],[colspan],caption,tfoot')) return false;
-    if (!clean(table.textContent)) { table.remove(); continue; }
-    const headings = [...table.querySelectorAll('thead tr > th')].map(th => clean(th.textContent));
-    const rows = [...table.querySelectorAll('tbody > tr')];
-    if (headings.length !== 2 || new Set(headings).size !== 2 || headings.some(h => !h || h.length > 120) ||
-      table.rows.length !== rows.length + 1 || !rows.length || rows.length > 60) return false;
-    const columns = [[], []];
-    for (const row of rows) {
-      if (row.cells.length !== 2) return false;
-      for (const [i, cell] of [...row.cells].entries()) {
-        const time = clean(cell.textContent);
-        if (!/^(?:[1-9]|1[0-2]):[0-5]\d [ap]\.m\.$/i.test(time)) return false;
-        columns[i].push(time);
-      }
-    }
-    const times = table.ownerDocument.createElement('p');
-    times.textContent = headings.map((h, i) => h + ' — ' + columns[i].join(', ')).join('\n');
-    table.replaceWith(times);
-  }
-  return true;
-}
-
-const bodySelectors = {
-  alaska: '.et_pb_post_content', msy: '.et_pb_post_content', reno: '.news-detail__content.wysiwyg',
-  frontier: '.text_companyprofile', lufthansa: '.text_companyprofile', schiphol: 'article.div_text_companyprofile',
-  nebraskaparks: 'section.body-content .container.slim > .wp-content', ridemetrolink: '.blog-article',
-  hyatt: '.wd_news_body', vail: '.wd_news_body', whg: '.container.panel.content',
-  everglades: 'main.blog-post .post-content',
-};
-
-function articleText(body, title, publisher) {
-  const dom = new JSDOM(body, { virtualConsole: new VirtualConsole() });
-  try {
-    const doc = dom.window.document;
-    const heading = Array.from(doc.querySelectorAll(headlineSelector(publisher))).find(h => words(h.textContent) === words(title));
-    const article = heading?.closest('article');
-    const scope = article || heading?.closest('main,[role="main"],#content') || doc;
-    doc.querySelectorAll('script,style,template,noscript,iframe,svg,form,button,nav,aside,header,footer,figure,' +
-      '[hidden],[inert],[aria-hidden="true"],[role="navigation"],.comments,.related,.share,.sidebar,#gallery-dialog-error')
-      .forEach(node => node.remove());
-    // DOI includes related releases as article cards inside the main press release.
-    // Exclude only explicitly marked cards. Ambiguous lists still fail closed.
-    if (publisher === 'doi' && heading && scope !== doc) {
-      scope.querySelectorAll('article.node--view-mode-full article.node--view-mode-card').forEach(node => node.remove());
-    }
-    // Never take the first unrelated article from a list or a sidebar.
-    // querySelectorAll counts descendants, not the article enclosing the headline.
-    const selector = bodySelectors[publisher];
-    let root;
-    if (selector) {
-      const matches = doc.querySelectorAll(selector);
-      if (!heading || matches.length !== 1 || matches[0].querySelector('article')) return '';
-      root = matches[0];
-    } else {
-      if (scope.querySelectorAll('article').length > (article ? 0 : 1)) return '';
-      root = scope.querySelector('.entry-content,[itemprop="articleBody"],.field--name-body,.ArticleBody') ||
-        article || scope.querySelector('article') || (scope === doc ? doc.querySelector('main,[role="main"],#content') : scope);
-    }
-    if (!root || (publisher === 'kingcounty' && !departureTimes(root)) || root.querySelector('table')) return '';
-    const paragraphs = Array.from(root.querySelectorAll('p,li'), node => {
-      if (node.matches('li') && node.querySelector('p,li')) return '';
-      return clean(node.textContent.replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/gi, ''));
-    }).filter(p => p && !/^(?:media contact|contact|news release date|last updated|share|related posts)\b/i.test(p));
-    const text = [...new Set(paragraphs)].join('\n');
-    // Do not silently drop conditions at the end of a long release.
-    return text.length <= 12000 && words(text).split(' ').length >= 90 ? text : '';
-  } finally { dom.window.close(); }
-}
 
 async function generate({ apiKey, model, fetcher }, name, schema, instructions, input) {
   // The same profile applies to the report and its separate source review.
@@ -144,9 +97,16 @@ async function generate({ apiKey, model, fetcher }, name, schema, instructions, 
         text: { format: { type: 'json_schema', name, strict: true, schema } },
       }),
     });
-    if (!response.ok) throw new Error();
+    if (!response.ok) throw Object.assign(new Error(), { status: response.status });
     response = await response.json();
-  } catch { throw new Error('Travel News model request failed'); }
+  } catch (error) {
+    const status = error?.status;
+    if (Number.isInteger(status) && status >= 400 && status <= 599) {
+      throw new ModelFailure('model_http_' + status, 'Model returned HTTP ' + status + '.', status < 500 && status !== 408);
+    }
+    if (error?.name === 'TimeoutError') throw new ModelFailure('model_timeout', 'Model request timed out.');
+    throw new ModelFailure('model_transport', 'Model connection or JSON response failed.');
+  }
   if (response?.status !== 'completed' || response.error || !Array.isArray(response.output)) return null;
   const messages = response.output.filter(part => part?.type !== 'reasoning');
   const [message] = messages;
@@ -171,81 +131,150 @@ function overlaps(parts, original) {
   });
 }
 
-function figures(text) {
-  // Preserve attached currencies, flight codes, times and percentages. Context is checked separately.
-  const numbers = (text.match(/(?:[$€£¥]\s*|[A-Z]{2,3})?\d+(?:[.,:]\d+)*(?:\s*(?:%|[ap]\.?m\.?\b))?/gi) || [])
-    .map(number => number.toLowerCase().replace(/\s|\.(?=[m])/g, ''));
-  // Check month/day pairs together so 'June 15' cannot borrow the 15 from 'May 15'.
-  const dates = text.match(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b/gi) || [];
-  const weekdays = text.match(/\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b/gi) || [];
-  return [...numbers, ...dates.map(s => s.slice(0, 3).toLowerCase() + s.slice(-2).trim()),
-    ...weekdays.map(s => s.slice(0, 3).toLowerCase())];
+class ModelFailure extends Error {
+  constructor(code, message, stop = false) {
+    super(message);
+    this.code = code;
+    this.stop = stop;
+  }
 }
 
-async function writeDraft(item, { apiKey, model, fetcher = fetch, now = new Date(), related, seenBody } = {}) {
-  const hold = (reason, copy = null) => ({ copy, reason });
-  if (!apiKey || !model) return hold('Configure the Travel News model and API key.');
-  const publisher = sources.find(source => source.id === item?.publisher);
-  const age = now.getTime() - Date.parse(item?.checkedAt);
-  if (!publisher || !item.url || storyUrl(publisher, item.url) !== item.url ||
-    !item.title || typeof item.title !== 'string' || item.title.length > 240 ||
-    !item.category || classify(publisher, item.title) !== item.category || !timely(item, eastern.format(now)) ||
-    !Number.isFinite(age) || age < 0 || age >= 86400000) return hold('Source requires fresh verification.');
-  if (publisher.id === 'state' || item.category === 'Travel Alerts' || sensitive.test(item.title)) return hold(holds.risk);
+const hold = (stage, code, reason, copy = null, extra = {}) => ({ copy, reason, stage, code, ...extra });
+function failure(stage, error, copy = null) {
+  if (!(error instanceof ModelFailure)) throw error;
+  return hold(stage, error.code, error.message, copy, { technical: true, stop: error.stop });
+}
+
+function issueDetail(result) {
+  const label = field.enum.includes(result?.field) && result.field !== 'none' ? ' (' + result.field + ')' : '';
+  const hint = typeof result?.issue === 'string' && Object.hasOwn(issues, result.issue) ? ' ' + issues[result.issue] : '';
+  return label + hint;
+}
+
+// Apply to the body, independently of promotional wording in a feed headline.
+// This is a minimum evidence check. The reviewer still has to confirm the actual change.
+function tripDetail(body) {
+  const travel = /\b(?:passengers?|travel(?:ers?|ling)?|visitors?|riders?|guests?|flights?|routes?|airports?|stations?|ferr(?:y|ies)|boats?|trains?|transit|bus(?:es)?|trails?|parks?|entrance|passes|admission|hotels?|resorts?|rooms?|lodging|accommodations?|stays?|tours?|cruises?|rides?|sailings?|campgrounds?|attractions?|tickets?|fares?|destinations?|miles|lounges?)\b/i;
+  const practical = /[$£€¥]|\b(?:starts?|begins?|opens?|opening|reopens?|returns?|add(?:s|ing)?|launch\w*|routes?|connects?|service|operat\w*|schedul\w*|depart\w*|arriv\w*|weekday\w*|weekend\w*|daily|season\w*|hour\w*|spring|summer|fall|winter|effective|available|through|until|requires?|access|book\w*|reserv\w*|redeem\w*|eligib\w*|fees?|costs?|free|discounts?|fares?|rates?|pay\w*|tickets?)\b/i;
+  if (!travel.test(body) || !practical.test(body)) return false;
+  // A company award or financial release can mention both hotels and service.
+  // Require an actual change, price or condition when the lead is corporate.
+  const corporate = /\b(?:quarterly results|earnings|dividends?|shareholders?|board of directors|annual report|awards?|accolades?|ranked|recognition)\b/i;
+  const concrete = /[$£€¥]\s*\d|\b(?:booking window|reservations? (?:open|start|are required)|book (?:by|before)|valid (?:from|through)|starts? on|opens? (?:on|in)|new (?:flight|route|service)|service (?:will |is )?(?:begin|resum)\w*|effective (?:from|\d))\b/i;
+  return !corporate.test(body.slice(0, 550)) || concrete.test(body);
+}
+
+// A partial number or term ("available" inside "unavailable") is not a quote.
+function verifiedFragment(text, fragment) {
+  if (typeof fragment !== 'string' || fragment.length > 500 || !/^(?:\S+ ){3,9}\S+$/.test(fragment)) return false;
+  for (let i = text.indexOf(fragment); i >= 0; i = text.indexOf(fragment, i + 1)) {
+    const before = text[i - 1] || '';
+    const after = text.slice(i + fragment.length, i + fragment.length + 2);
+    if (!/[\p{L}\p{N}$£€¥]/u.test(before) && !/^(?:[\p{L}\p{N}%]|[.:,]\d)/u.test(after)) return true;
+  }
+  return false;
+}
+
+async function writeDraft(item, { apiKey, model, fetcher = fetch, now = new Date(), related, seenBody,
+  existingCopy = null, beforeModel = async () => true } = {}) {
+  const source = (code, reason, extra) => hold('source', code, reason, null, extra);
+  if (!apiKey || !model) return hold('writer', 'configuration', 'Configure the Travel News model and API key.', null, { stop: true });
+  const publisher = sources.find(s => s.id === item?.publisher);
+  if (!publisher || !item.url || storyUrl(publisher, item.url) !== item.url) {
+    return source('source_url', 'The URL does not belong to an approved source.');
+  }
+  if (!item.title || typeof item.title !== 'string' || item.title.length > 240 ||
+    !item.category || classify(publisher, item.title) !== item.category) {
+    return source('source_category', 'The title or travel category failed verification.');
+  }
+  const age = now.getTime() - Date.parse(item.checkedAt);
+  if (!(age >= 0 && age < 3600000) || !timely(item, eastern.format(now))) {
+    return source('source_stale', 'The announcement or source verification is out of date.');
+  }
+  if (publisher.id === 'state' || item.category === 'Travel Alerts' || sensitive.test(item.title)) return source('risk', holds.risk);
   let page;
   try { page = await request(publisher, item.url, fetcher); }
   catch (error) {
-    if (error.status === 403) {
-      return { ...hold('Source access denied. Check the official page before publishing.'), sourceDenied: true };
+    if (error.status === 403) return source('source_http_403', 'Access to the original page was denied (HTTP 403).', { sourceDenied: true });
+    if (Number.isInteger(error.status) && error.status >= 300 && error.status <= 599) {
+      return source('source_http_' + error.status, 'The official page returned HTTP ' + error.status + '.');
     }
-    throw new Error('Travel News source request failed');
+    return source('source_fetch', 'Could not retrieve the official page within the permitted redirects, size and timeout.');
   }
-  if (storyUrl(publisher, page.url) !== item.url || !verifyPage(publisher, item, page)) return hold('Source changed since collection.');
-  const body = articleText(page.body, item.title, publisher.id);
-  if (!body) return hold(holds.weak);
+  if (storyUrl(publisher, page.url) !== item.url || !verifyPage(publisher, item, page)) {
+    return source('source_changed', 'The official page URL, headline or publication date no longer matches the scan.');
+  }
+  const extracted = extractArticle(page.body, item.title, publisher.id);
+  if (!extracted.body) return source(extracted.code, extracted.reason);
+  const { body } = extracted;
   const original = item.title + '\n' + body;
-  if (sensitive.test(original)) return hold(holds.risk);
-  if (injection.test(original)) return hold(holds.unsafe);
+  if (sensitive.test(original)) return source('risk', holds.risk);
+  if (injection.test(original)) return source('unsafe', holds.unsafe);
+  if (!tripDetail(body)) return source('no_trip_detail', 'No clear travel service, visit or booking detail in the announcement body.');
 
-  // Different publishers can syndicate one release under unrelated headlines.
-  // Retain only a digest in the private journal, never the body or review evidence.
+  // Store only a digest. The prior draft is a review target, never a source.
   const digest = createHash('sha256').update(clean(body).normalize('NFKC').toLowerCase()).digest('hex');
-  if (seenBody?.(digest)) return hold(holds.duplicate);
+  if (seenBody?.(digest)) return source('duplicate_body', holds.duplicate);
   const options = { apiKey, model, fetcher };
   const announcement = { publisher: publisher.name, headline: item.title, date: item.date, body };
-  const priorCoverage = related?.(item.title, body) || [];
-  const input = { today: eastern.format(now), announcement, priorCoverage };
-  const result = await generate(options, 'travel_report', draft, writer, input);
-  if (!result?.copy) return hold('No usable draft returned. Review the source.');
+  const input = { today: eastern.format(now), announcement, priorCoverage: related?.(item.title, body) || [] };
+  const cancelled = copy => hold('publication', 'job_changed',
+    'The scan, permissions, coverage or available quota changed before the next model request.', copy);
+  let candidate = existingCopy;
+  if (!candidate) {
+    if (!await beforeModel()) return cancelled(null);
+    let result;
+    try { result = await generate(options, 'travel_report', draft, writer, input); }
+    catch (error) { return failure('writer', error); }
+    if (!result || !Object.hasOwn(result, 'copy')) {
+      return hold('writer', 'model_incomplete', 'The model returned no complete structured draft.', null, { technical: true });
+    }
+    if (!result.copy || (result.issue !== undefined && result.issue !== 'none')) {
+      return hold('writer', 'writer_declined', 'The writer declined this announcement.' + issueDetail(result));
+    }
+    candidate = result.copy;
+  }
   let copy;
-  try { copy = validateCopy(result.copy); }
-  catch { return hold('Draft did not meet editorial format requirements.'); }
-
+  try { copy = validateCopy(candidate); }
+  catch (error) {
+    return hold('writer', 'invalid_copy', error instanceof DeskError ? error.message : 'The draft format is invalid.');
+  }
   const parts = [copy.title, copy.country, copy.description, copy.summary,
     ...copy.sections.flatMap(section => [section.heading, ...section.paragraphs])];
   const prose = parts.join('\n');
-  if (injection.test(prose)) return hold(holds.unsafe);
-  if (sensitive.test(prose)) return hold(holds.risk);
-  if (words(copy.title) === words(item.title) || overlaps(parts, original)) return hold(holds.copied);
-  const known = new Set(figures(original));
-  if (figures(prose).some(value => !known.has(value))) return hold(holds.unsupported, copy);
+  if (injection.test(prose)) return hold('facts', 'unsafe', holds.unsafe);
+  if (sensitive.test(prose)) return hold('facts', 'risk', holds.risk);
+  if (words(copy.title) === words(item.title) || overlaps(parts, original)) return hold('facts', 'copied', holds.copied);
+  const mismatch = checkFacts(original, prose);
+  if (mismatch) return hold('facts', mismatch.code, mismatch.reason, copy);
 
+  if (!await beforeModel(copy)) return cancelled(copy);
   let audit;
-  try {
-    audit = await generate(options, 'travel_review', review, reviewer, { ...input, copy });
-  } catch {
-    return hold('Review unavailable. Check the draft manually.', copy);
+  try { audit = await generate(options, 'travel_review', review, reviewer, { ...input, copy }); }
+  catch (error) { return failure('review', error, copy); }
+  const decision = audit?.decision;
+  if (decision !== 'supported') {
+    if (typeof decision !== 'string' || !Object.hasOwn(holds, decision)) {
+      return hold('review', 'review_incomplete', 'The independent review returned no valid decision.', copy, { technical: true });
+    }
+    return hold('review', decision, holds[decision] + issueDetail(audit),
+      ['unsafe', 'copied', 'risk', 'duplicate'].includes(decision) ? null : copy);
   }
-  if (audit?.decision !== 'supported') {
-    const decision = audit?.decision;
-    const reason = typeof decision === 'string' && Object.hasOwn(holds, decision)
-      ? holds[decision] : 'Review incomplete. Check the draft manually.';
-    return hold(reason, ['unsafe', 'copied', 'risk', 'duplicate'].includes(decision) ? null : copy);
+  if ([audit.issue, audit.field].some(value => value !== undefined && value !== 'none')) {
+    return hold('review', 'review_conflict', 'Approval conflicts with an unresolved review finding.' + issueDetail(audit), copy);
   }
   const evidence = audit.evidence;
-  if (!Array.isArray(evidence) || evidence.length !== copy.sections.length ||
-    evidence.some(quote => typeof quote !== 'string' || !/^(?:\S+ ){3,9}\S+$/.test(quote) || !clean(body).includes(quote)) ||
-    new Set(evidence).size !== evidence.length) return hold('Review evidence could not be verified.', copy);
+  if (!Array.isArray(evidence) || evidence.length !== copy.sections.length) {
+    return hold('review', 'evidence_count', 'Each section needs its own supporting source fragment.', copy);
+  }
+  const verified = new Set();
+  const text = clean(body);
+  for (const [i, quote] of evidence.entries()) {
+    if (!verifiedFragment(text, quote) || verified.has(quote)) {
+      return hold('review', 'evidence_invalid', 'Section ' + (i + 1) + ' needs distinct, verifiable evidence from the source (4–10 words).', copy);
+    }
+    verified.add(quote);
+  }
   return { copy, reason: '' };
 }
 
