@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { JSDOM, VirtualConsole } = require('jsdom');
 const { headlineSelector } = require('./travel-news-sources.cjs');
 const { clean, words } = require('./newsRules');
@@ -34,12 +35,47 @@ function departureTimes(root) {
 }
 
 const bodySelectors = {
+  nps: '.nps-news-release__body',
   alaska: '.et_pb_post_content', msy: '.et_pb_post_content', reno: '.news-detail__content.wysiwyg',
   frontier: '.text_companyprofile', lufthansa: '.text_companyprofile', schiphol: 'article.div_text_companyprofile',
   nebraskaparks: 'section.body-content .container.slim > .wp-content', ridemetrolink: '.blog-article',
   hyatt: '.wd_news_body', vail: '.wd_news_body', whg: '.container.panel.content',
   everglades: 'main.blog-post .post-content',
 };
+
+// TriMet's reporting contacts can include the word "emergency" even on
+// routine fare notices. Only this exact terminal heading + phone block
+// (reviewed 2026-12-30) is boilerplate. Changing any text fails closed.
+function trimetContacts(root) {
+  const p = root.querySelector(':scope > p.wp-block-paragraph:last-of-type');
+  const h = p?.previousElementSibling;
+  if (!h?.matches('h3.wp-block-heading') || p.children.length || h.children.length) return;
+  const rest = root.ownerDocument.createRange();
+  rest.selectNodeContents(root);
+  rest.setStartAfter(p);
+  if (clean(rest.toString())) return;
+  const block = clean(h.textContent) + '\n' + clean(p.textContent);
+  if (createHash('sha256').update(block).digest('hex') !==
+    'ecdd9deb7e91c3cd9d5407d80220b6f198bac1fc38ded94a38f6b3dba511c4d4') return;
+  h.remove();
+  p.remove();
+}
+
+// Preserve prose *between* paragraphs and lists. A p/li-only read of an
+// NPS release can lose every warning and still pass on park footer hours.
+function mixedText(root) {
+  // HTML line wrapping is whitespace. Introduce paragraph separators only
+  // at actual block boundaries so inline fare and date clauses stay intact.
+  const text = root.ownerDocument.createTreeWalker(root, 4); // SHOW_TEXT
+  while (text.nextNode()) text.currentNode.data = text.currentNode.data.replace(/\s+/gu, ' ');
+  for (const node of root.querySelectorAll('p,li,ul,ol,h2,h3,h4,h5,h6,br,div,section,blockquote,dl,dt,dd')) {
+    node.before('\n');
+    node.after('\n');
+  }
+  return root.textContent.split(/\n+/).map(line =>
+    clean(line.replace(/(?:https?:\/\/|www\.)\S+|(?<!\S)\S+@\S+/gi, '')))
+    .filter(Boolean).join('\n');
+}
 
 // Exact issuer labels only. "About Hyatt Regency Penang", for example, may
 // describe the property itself. Never drop the rest of an article at a heading.
@@ -147,7 +183,13 @@ function extractArticle(html, title, publisher) {
       return reject('source_timetable', 'Cannot safely match departure times to route directions. Verify the timetable.');
     }
     if (root.querySelector('table')) return reject('source_table', 'Unsupported table layout. Check fares, dates and conditions manually.');
-    const body = paragraphs(root, publisher);
+    if (publisher === 'trimet') trimetContacts(root);
+    if (publisher === 'nps') {
+      root.querySelectorAll('.TagList').forEach(node => node.remove());
+      const last = root.lastElementChild;
+      if (last?.matches('p') && words(last.textContent) === 'rss feed what is rss') last.remove();
+    }
+    const body = ['nps', 'trimet'].includes(publisher) ? mixedText(root) : paragraphs(root, publisher);
     if (body.length > maxLength) {
       return reject('source_long', 'Source contains ' + body.length + ' characters after cleanup. Maximum ' + maxLength + '. No text was truncated.');
     }

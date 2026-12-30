@@ -129,7 +129,10 @@ test('Express serves only validated public variants and invalidates them on with
   }
   const data = await (await fetch(root)).json();
   assert.doesNotMatch(JSON.stringify(data), /photoEvidence|upload\.wikimedia|private|sha256|photo attached/);
-  assert.equal((await (await fetch(root + '?view=usage')).json()).day.used, 1);
+  // The HTTP clock moves, but the fixture was published on a fixed NY day.
+  const usage = await (await fetch(root + '?view=usage')).json();
+  assert.equal(usage.cycles.find(c => c.generatedAt === snapshot.generatedAt).used, 1);
+  assert.equal(usage.day.used, usage.day.period === day ? 1 : 0);
   await change({ action: 'withdraw', id: (await store.read()).items[0].id });
   assert.equal((await image()).status, 404);
 });

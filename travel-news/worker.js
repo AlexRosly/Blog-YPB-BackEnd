@@ -18,7 +18,7 @@ async function refresh(store, run = collect, ensureLease = async () => {}) {
   await ensureLease();
   // Only this process knows its effective PM2 settings. Preserve the public
   // feed even if the configured limit is invalid (runDesk still fails closed).
-  await store.saveSnapshot(result, workerLimits());
+  await store.saveSnapshot(result, workerLimits(), 1);
   return result;
 }
 
@@ -55,14 +55,23 @@ async function tick(store, { run = collect, writer = writeDraft, photos, clock =
       return scan;
     }, ensure);
     console.info('Travel News scan', result.generatedAt, result.items.length, 'notices');
-    await runDesk(writer, store, clock, ensure, async id => {
-      // The article may become inaccessible between collection and the writer's recheck.
-      await ensure();
-      const retryAt = new Date(+clock() + 24 * hour).toISOString();
-      blocked.push({ id, stage: 'page', retryAt });
-      await store.saveCooldowns(owner, clock(), blocked);
-      console.warn('Travel News HTTP 403', id, 'recheck', 'retry from', retryAt);
-    });
+    const trace = require('./newsDiagnostics').selectionTrace(result);
+    let complete = false;
+    try {
+      await runDesk(writer, store, clock, ensure, async id => {
+        // The article may become inaccessible between collection and the writer's recheck.
+        await ensure();
+        const retryAt = new Date(+clock() + 24 * hour).toISOString();
+        blocked.push({ id, stage: 'page', retryAt });
+        await store.saveCooldowns(owner, clock(), blocked);
+        console.warn('Travel News HTTP 403', id, 'recheck', 'retry from', retryAt);
+      }, trace);
+      complete = true;
+    } finally {
+      // A telemetry problem must never run the paid workflow twice.
+      try { await store.saveSelection(result.generatedAt, trace.rows, complete); }
+      catch { console.warn('Travel News selection diagnostics unavailable', result.generatedAt); }
+    }
     // Only a failed cycle needs an hourly recovery attempt. A partial outage is isolated.
     delay = 6 * hour;
     // Publish first. A photo outage cannot turn a successful collection into

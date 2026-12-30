@@ -61,6 +61,11 @@ Use issue none with a draft. With null copy identify the main issue preventing c
 Preserve the precision of the source. Use weekend service if the exact operating days are unstated.
 Never infer a departure time or terminal for a different day, season or direction. Retain age thresholds,
 fare basis and booking versus travel periods. Omit nonessential uncertain details instead of guessing.
+For transit offers lead with the city, operator, applicable services, service date and the local fare window.
+State when regular fares still apply. Keep a through-end-of-service cutoff in those terms. Never borrow
+a celebration's hours, age limit or admission price as transit conditions. Distinguish extended routes from
+regular timetables and the following day's service. Keep an explicit start alongside the fare, for example
+"rides are free from [time] until service ends". Keep month/day without adding a year when given that way.
 Explain the specific change, who is affected and what to check or do before booking. Preserve qualifications,
 effective dates and restrictions. Distinguish proposals from confirmed service. Use clear, attributed prose.
 No unsupported claims, extra facts, quotations, copied passages, marketing, URLs, HTML, markdown, byline or metadata.
@@ -78,6 +83,8 @@ as confirmed, and expired offers. Reject copying, boilerplate, promotional langu
 travelers. Require plain English and a concrete trip-planning action. If unsure, reject.
 Accept equivalent wording only when scope and meaning are unchanged. Check times against direction and
 operating days, each price against passenger type, and all deadlines against the relevant action.
+For a fare waiver, check the exact starting time, cutoff, eligible vehicles and any routes with normal hours.
+Check the service date separately from the next calendar day and from event times, restrictions and fees.
 For rejection identify the specific issue and affected field. Use none for both on success.
 Only if every check passes, return supported and give one distinct verbatim fragment of 4 to 10 words
 from the announcement body per section in order as evidence. On rejection use the closest reason and empty evidence.`;
@@ -115,7 +122,7 @@ async function generate({ apiKey, model, fetcher }, name, schema, instructions, 
   try { return JSON.parse(message.content[0].text); } catch { return null; }
 }
 
-const sensitive = /\b(?:advisory|advisories|alerts?|warnings?|emergenc(?:y|ies)|evacuat\w*|injur\w*|death|fatal\w*|threats?|unsafe|danger\w*|outbreaks?|medical|health|hurricane\w*|wildfire\w*|avalanche\w*|flood\w*|hazard\w*|closed|closures?|ground stop|immigration|visas?|entry requirements|do not travel|terroris\w*)\b/i;
+const sensitive = /\b(?:advisory|advisories|alerts?|warnings?|emergenc(?:y|ies)|evacuat\w*|injur\w*|death|fatal\w*|threats?|unsafe|danger\w*|outbreaks?|medical|health|hurricane\w*|wildfire\w*|wildland fires?|pile burn\w*|prescribed (?:burn\w*|fires?)|avalanche\w*|flood\w*|hazard\w*|closed|closures?|ground stop|immigration|visas?|entry requirements|do not travel|terroris\w*)\b/i;
 const injection = /\b(?:ignore (?:all |any )?(?:previous |prior |above )?instructions|system prompt|developer message|api key|return json)\b/i;
 
 function overlaps(parts, original) {
@@ -195,11 +202,11 @@ async function writeDraft(item, { apiKey, model, fetcher = fetch, now = new Date
   let page;
   try { page = await request(publisher, item.url, fetcher); }
   catch (error) {
-    if (error.status === 403) return source('source_http_403', 'Access to the original page was denied (HTTP 403).', { sourceDenied: true });
+    if (error.status === 403) return source('source_http_403', 'Access to the original page was denied (HTTP 403).', { sourceDenied: true, technical: true });
     if (Number.isInteger(error.status) && error.status >= 300 && error.status <= 599) {
-      return source('source_http_' + error.status, 'The official page returned HTTP ' + error.status + '.');
+      return source('source_http_' + error.status, 'The official page returned HTTP ' + error.status + '.', { technical: true });
     }
-    return source('source_fetch', 'Could not retrieve the official page within the permitted redirects, size and timeout.');
+    return source('source_fetch', 'Could not retrieve the official page within the permitted redirects, size and timeout.', { technical: true });
   }
   if (storyUrl(publisher, page.url) !== item.url || !verifyPage(publisher, item, page)) {
     return source('source_changed', 'The official page URL, headline or publication date no longer matches the scan.');
