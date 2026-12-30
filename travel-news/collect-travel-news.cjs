@@ -6,7 +6,9 @@ const { eastern, identity, timely } = require('./newsRules.js');
 const day = 86400000;
 const { maxPerSource, maxItems } = require('./newsCapacity');
 const concurrency = 8;
-const sourceTimeout = 120000; // Five waves of 8 fit within the 15-minute lease.
+// Bound the complete set of batches to twelve minutes of network time,
+// leaving room for parsing and persistence under the worker’s 15-minute lease.
+const sourceTimeout = Math.min(120000, Math.floor(720000 / Math.ceil(sources.length / concurrency)));
 const maxBytes = 2 * 1024 * 1024;
 
 async function readText(response) {

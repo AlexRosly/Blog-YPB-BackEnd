@@ -35,7 +35,7 @@ const copy = {
     ] },
   ],
 };
-const audit = { decision: 'supported', issue: 'none', field: 'none',
+const audit = { travelerDecision: 'check your final train before deciding how long to stay', tipEvidence: '', decision: 'supported', issue: 'none', field: 'none',
   evidence: ['through the end of service', 'on its regular schedule'] };
 
 module.exports = { trimet, html, copy, audit };

@@ -94,7 +94,7 @@ test('a photo outage after publication cannot cause failed collection, a second 
     } });
   assert.ok(alreadyPublished && result);
   assert.equal(calls, 1);
-  assert.equal((await readPublic(store, now)).published[0].story.photo.src, '/social/travel-resources.png');
+  assert.equal((await readPublic(store, now)).published[0].story.photo.src, '/travel-news/covers/ferry.webp');
   const previous = await usage();
   const failed = await enrichPublished(db, { clock, select: async () => { throw new Error('private'); } });
   assert.equal(failed.failed, 1);

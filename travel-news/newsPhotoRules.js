@@ -32,35 +32,64 @@ function checkedPhoto(photo, notice) {
 
 // Prefer missing a match over identifying a destination from a generic word,
 // an airline alone, a country or the date of the article.
-const landmark = /\b(?:airport|station|water taxi|ferry|terminal|national park|state park|bridge|railway|railroad|harbor|harbour|hotel|resort|beach|mountain|island|falls|trail|canyon|express|pier|museum|valley|monument|lake|tower)\b/i;
-const generic = new Set(('a the at from to of and in for new american international global united states city county north south east west air ' +
+const landmark = /\b(?:airport|station|water taxi|light rail|ferry|terminal|national park|state park|bridge|railway|railroad|harbor|harbour|hotel|resort|beach|mountain|mount|island|falls|trail|canyon|express|pier|museum|valley|monument|lake|tower|aquarium|gardens|tramway|rail|monorail|castle|cathedral|lighthouse|glacier|plaza|waterfront|seaport|marina|gondola|boardwalk|shoreline|botanic garden|statue|opera house|aqueduct|scenic drive|parkway|space needle|observatory|skyway|basilica|stadium|cruise port|market|fortress|archipelago|sanctuary|national forest|hot springs|botanical garden|palace)\b/i;
+// A chain alone is ambiguous. Require an actual property or destination.
+const property = /^(?:Hyatt (?:Regency|Place|House|Centric)|Grand Hyatt|Park Hyatt|Four Seasons|Waldorf Astoria|Ritz-Carlton|JW Marriott|InterContinental|Hilton Garden Inn|Disneyland|Walt Disney World) [\p{Lu}][\p{L}’'.-]+/u;
+const specific = name => landmark.test(name) || property.test(name) ||
+  /^(?:Walt Disney World|Tokyo Disneyland|Hong Kong Disneyland|Disneyland Paris|Disney California Adventure)$/.test(name);
+const generic = new Set(('a the at from to of and in for new american international global united states city county north south east west air mount pass downtown old main tourist light rail central ' +
   'airlines flights deals service travel season spring summer winter fall year national state park beach country center centre ' +
   'airport water taxi ferry terminal railway railroad island station express mountain hotel resort pier bridge lake trail ' +
   'tourism visitors passenger passengers airlines weekends weekend visitors opens opening extension adds return returns starts ' +
   'announces launches brings restores extends schedule route tickets fees prices free tickets changes updates daily').split(' '));
 
-const ambiguous = /^(?:union station|central station|central park|main street|international airport|grand hotel|holiday inn|hyatt regency|hilton hotels?|king county|water taxi|new york|springfield|[a-z ]+ (?:airlines|air lines|airways|hotels|resorts))$/;
+const ambiguous = /^(?:new years?(?: eve| day)?|christmas(?: eve| day)?|independence day|labor day|memorial day|union station|central station|central park|main street|international airport|grand hotel|holiday inn|hyatt regency|hilton hotels?|king county|water taxi|new york|springfield|[a-z ]+ (?:airlines|air lines|airways|hotels|resorts))$/;
 const contains = (haystack, needle) => (' ' + words(haystack) + ' ').includes(' ' + words(needle) + ' ');
+// A model suggestion is only a search term. No URLs, celebrity names,
+// invented aliases, quotes or search operators. Search only a named physical
+// subject in the public lead that the reviewer could also see in the source.
+function groundedSubjects(suggestions, copy, source) {
+  if (!Array.isArray(suggestions)) return [];
+  const lead = [copy.title, copy.summary, copy.description];
+  const result = new Set();
+  for (const name of suggestions.slice(0, 3)) {
+    if (!text(name, 85) || !/^[\p{Lu}][\p{L}\p{M}’'.-]*(?: (?:(?:of|the|and|de|du|del|la|le|des|da|di|van|von|den|am|an|der) ){0,2}[\p{Lu}][\p{L}\p{M}’'.-]*){1,7}$/u.test(name) ||
+        !specific(name) || ambiguous.test(words(name)) || !safeLabel(name) ||
+        !words(name).split(' ').some(t => t.length > 2 && !generic.has(t)) ||
+        !lead.some(line => contains(line, name)) || (source && !contains(source, name))) continue;
+    result.add(name);
+  }
+  return [...result];
+}
+
 function topics(item) {
   const { title, summary } = item.copy;
   const candidates = new Set();
+  // Require both the operator and the named local service. A holiday
+  // alone is not a subject, nor does every transit story depict a train.
+  if (item.notice.publisherId === 'trimet' && contains(item.notice.title, 'TriMet') &&
+      contains(title, 'TriMet') && contains(title + ' ' + summary, 'MAX') &&
+      contains(title + ' ' + summary, 'Portland')) candidates.add('TriMet MAX');
   for (const line of [title, item.notice.title, summary]) {
-    const groups = line.match(/\b[A-Z][\p{L}'’.-]+(?:[ -](?:of |the |and )?[A-Z][\p{L}'’.-]+){1,7}/gu) || [];
+    const groups = line.match(/\b[A-Z][\p{L}'’.-]+(?:[ -](?:(?:of|the|and|de|du|del|la|le|des|da|di|van|von|den|am|an|der) ){0,2}[A-Z][\p{L}'’.-]+){1,7}/gu) || [];
     for (const group of groups) {
       const parts = group.replace(/[.,;:]+$/, '').split(' ');
       while (parts.length > 1 && /^(?:The|Visit|Explore|At|From|In|On|To|For|As)$/.test(parts[0])) parts.shift();
       const name = parts.join(' ');
       const distinctive = words(name).split(' ').filter(t => t.length > 2 && !generic.has(t));
-      if (name.length > 85 || !distinctive.length || (!landmark.test(name) && distinctive.length < 2)) continue;
+      if (name.length > 85 || !distinctive.length || !specific(name) || !safeLabel(name)) continue;
       if (ambiguous.test(words(name)) || !contains(title, name) ||
         (!contains(item.notice.title, name) && !contains(summary, name))) continue;
       candidates.add(name);
     }
   }
-  return [...candidates].slice(0, 4);
+  // Give concrete objects priority over regional and business names.
+  // A term such as "Central Station" without its location is insufficient.
+  const grounded = groundedSubjects(item.photoSubjects, item.copy);
+  return [...new Set([...candidates, ...grounded])].slice(0, 3);
 }
 
-const unsuitable = /\b(?:logo|emblem|signage|information screen|sign|brochure|ticket machine|advertising|poster|screenshot|ticket|timetable|infographic|painting|drawing|illustration|cartoon|map|diagram|portrait|rendering|render|flag|seal|award|livery design|advertisement|ai generated|generated with ai|midjourney|stable diffusion|dall e|obsolete|demolished|accident|memorial|crash|nudity|nude)\b/i;
+const unsuitable = /\b(?:logo|emblem|signage|information screen|sign|brochure|ticket machine|advertising|poster|screenshot|ticket|timetable|infographic|painting|drawing|illustration|cartoon|map|diagram|portrait|rendering|render|flag|seal|award|livery design|advertisement|ai generated|generated with ai|midjourney|stable diffusion|dall e|obsolete|demolished|accident|memorial|crash|nudity|nude|damage|damaged|wreckage|burned|disaster|firefighters?|wildfires?|evacuation|debris|injured)\b/i;
 function knownCredit(credit) {
   return text(credit, 160) && !/\b(?:unknown|anonymous|uncredited|not specified|author missing|unidentified|unspecified|copyright holder)\b|^n\/?a$/i.test(credit);
 }
@@ -74,4 +103,4 @@ function relevant(label, names) {
   return safeLabel(label) && names.some(name => contains(label, name));
 }
 
-module.exports = { checkedPhoto, commonsName, licenses, relevant, topics, text, contains, knownCredit, safeLabel };
+module.exports = { checkedPhoto, commonsName, licenses, relevant, groundedSubjects, topics, text, contains, knownCredit, safeLabel };

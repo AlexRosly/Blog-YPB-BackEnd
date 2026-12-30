@@ -34,5 +34,23 @@
       "license": "CC BY-SA 4.0",
       "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
     }
+  },
+  {
+    "article": "https://news.trimet.org/2026/12/to-drone-shows-or-cherry-drops-ride-free-on-trimet-this-new-years-eve/",
+    "subject": "TriMet",
+    "id": "87ceda1b2d5743fc259df3f820dfc711d923d96f80ca918274c523bb1b13bfcd",
+    "checkedOn": "2026-12-30",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/c/c8/Type_5_MAX_train_at_Pioneer_Courthouse_SW_6th_station%2C_Dec_2025.jpg",
+    "originalSha256": "92ebfbd8ba29a443b698b1e7e1e170b854a79caf1f65471c1decff9a061973b1",
+    "photo": {
+      "provider": "commons",
+      "href": "https://commons.wikimedia.org/wiki/File:Type_5_MAX_train_at_Pioneer_Courthouse_SW_6th_station,_Dec_2025.jpg",
+      "credit": "Truflip99",
+      "title": "Type 5 MAX train at Pioneer Courthouse SW 6th station, Dec 2025",
+      "caption": "A TriMet MAX train at Pioneer Courthouse/SW 6th in downtown Portland in December 2025.",
+      "alt": "A white, blue and yellow TriMet MAX train beside the Pioneer Courthouse platform on a wet Portland street.",
+      "license": "CC BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/"
+    }
   }
 ]
