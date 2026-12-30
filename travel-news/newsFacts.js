@@ -105,6 +105,38 @@ function facts(text) {
   return out;
 }
 
+// A fare waiver can appear next to a list of events, each with a different
+// start time. Presence of that hour elsewhere does not make it a fare time.
+function checkRideWindow(source, proposed) {
+  const window = source.match(/\brides?\b[^.!?\n]{0,150}\b(?:will be|are) (?:fare[- ]free|free) (?:starting at|from) (\d{1,2}:\d\d[ap]m)\b[^.!?\n]{0,60}\b(?:through|until) (?:the )?end of service\b/i);
+  if (!window) return null;
+  const time = window[1];
+  const start = /\b(?:from|at|starting|beginning) (\d{1,2}:\d\d[ap]m)\b/gi;
+  const transit = /\b(?:rides?|riding|riders?|transit|trips?|trains?|bus(?:es)?|streetcar|fares?|MAX|TriMet)\b/i;
+  const waiver = /\b(?:free|no fare|without (?:a fare|paying)|at no (?:cost|charge))\b/i;
+  const clauses = proposed.split(/[.!?;\n]/).filter(c => transit.test(c) && waiver.test(c));
+  const starts = clauses.flatMap(c => Array.from(c.matchAll(start), m => m[1]));
+  if (!starts.length || starts.some(t => t !== time) ||
+    clauses.some(c => /\b(?:all day|all night|until midnight|(?:until|through|free before|to) \d{1,2}:\d\d[ap]m)\b/i.test(c))) {
+    return { code: 'fact_mismatch', reason: 'Check unsupported or missing free-ride start time and regular fare restrictions.' };
+  }
+  // The trip planner may mention the following day for trips after midnight.
+  const serviceDate = [...facts(window[0])].find(([, value]) => value.kind === 'date');
+  if (serviceDate) {
+    for (const clause of clauses) {
+      if (!clause.match(start)) continue;
+      const stated = facts(clause);
+      if (!stated.has(serviceDate[0]) && [...stated.values()].some(v => v.kind === 'date')) {
+        return { code: 'fact_mismatch', reason: 'Check unsupported service date for the start of free rides.' };
+      }
+    }
+  }
+  if (!/\b(?:through|until|to) (?:the end of service|service ends|the last (?:trip|departure)|the final (?:trip|departure))\b/i.test(proposed)) {
+    return { code: 'fact_mismatch', reason: 'Check unsupported or missing end-of-service condition on the fare waiver.' };
+  }
+  return null;
+}
+
 function checkFacts(original, prose) {
   const source = normalize(original);
   const proposed = weekendEquivalents(normalize(prose), source);
@@ -119,7 +151,7 @@ function checkFacts(original, prose) {
     const sample = token.length <= 28 && !/\d{7,}/.test(token) ? ' "' + token + '"' : '';
     return { code: 'fact_mismatch', reason: 'Check unsupported ' + kind + sample + ' against the original announcement.' };
   }
-  return null;
+  return checkRideWindow(source, proposed);
 }
 
 module.exports = { checkFacts };

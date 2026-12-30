@@ -108,12 +108,13 @@ function createStore(db) {
     }
     await append(state.revision, settingsOf(state), fields);
   }
-  async function saveSnapshot(next, limits) {
+  async function saveSnapshot(next, limits, flowVersion) {
     const top = await head();
     const revision = top?._id || 0;
     const previous = await snapshot(revision);
     if (previous && previous.generatedAt >= next.generatedAt) throw new DeskError('Outdated source refresh.', 409);
     const fields = { snapshot: next };
+    if (flowVersion === 1) fields.flowVersion = 1;
     if (limits !== undefined) {
       fields.scanLimits = limits;
       fields.quotaMetric = 'autoPublished';
@@ -150,7 +151,13 @@ function createStore(db) {
       { $set: { cooldowns } });
     if (!result.matchedCount) throw new Error('Scheduler lease expired');
   }
+  // String IDs like the scheduler do not advance editorial revisions, change
+  // quotas or enter the stories collection projection. Write once per scan.
+  async function saveSelection(generatedAt, rows, complete) {
+    await collection.insertOne({ _id: 'flow:' + generatedAt, rows, complete });
+  }
+  const diagnostics = top => require('./newsDiagnostics').diagnostics(collection, top);
   const usage = (top, day) => usageReport(collection, top, day);
-  return { read, change, saveSnapshot, claim, renew, append, head, publicationCounts, automatedHold, readCooldowns, saveCooldowns, usage };
+  return { read, change, saveSnapshot, saveSelection, diagnostics, claim, renew, append, head, publicationCounts, automatedHold, readCooldowns, saveCooldowns, usage };
 }
 module.exports = { DeskError, createStore };

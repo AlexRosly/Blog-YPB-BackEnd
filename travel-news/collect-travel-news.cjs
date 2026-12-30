@@ -1,6 +1,7 @@
 const { setTimeout: sleep } = require('node:timers/promises');
 const { sources, storyUrl, words, parseFeed, classify, verifyPage } = require('./travel-news-sources.cjs');
 
+const { priority } = require('./newsPriority');
 const { eastern, identity, timely } = require('./newsRules.js');
 const day = 86400000;
 const { maxPerSource, maxItems } = require('./newsCapacity');
@@ -112,7 +113,11 @@ async function collectSource(source, makeReader, now, cooldown) {
   }
   if (stats.invalid === rows.length) stats.error = 'No usable records';
   const seen = new Set();
-  for (const item of candidates.sort((a, b) => b.date.localeCompare(a.date))) {
+  // Rank useful expiring notices before the page-check cap, without
+  // letting old deals crowd out current material.
+  const rank = row => Date.parse(today) - Date.parse(row.date) <= 2 * day ? priority(row) : -1;
+  candidates.sort((a, b) => rank(b) - rank(a) || b.date.localeCompare(a.date));
+  for (const item of candidates) {
     if (stats.checked >= maxPerSource) break;
     if (identity(item.url, item.title).some(k => seen.has(k))) {
       stats.duplicates++;
@@ -138,6 +143,7 @@ async function collectSource(source, makeReader, now, cooldown) {
       }
     }
   }
+  stats.unchecked = Math.max(0, candidates.length - stats.checked - stats.duplicates);
   if (!stats.error && stats.checked && stats.checked === stats.failures) stats.error = 'No matching source pages';
   return { stats, stories };
 }

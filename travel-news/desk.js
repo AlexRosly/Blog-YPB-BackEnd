@@ -9,6 +9,8 @@ const { maxItems, generationLimits } = require('./newsCapacity');
 const { coverage } = require('./newsCoverage');
 const originalSources = require('./travelNewsSources.json');
 
+const { priority, trimetOffer, sameHolidayDeal, burning } = require('./newsPriority');
+const { nextFor, safeCode } = require('./newsReason');
 const modes = ['manual', 'draft', 'auto'];
 const categories = ['Flights', 'Travel Alerts', 'Destinations', 'National Parks', 'Travel Deals'];
 const day = 86400000;
@@ -55,6 +57,7 @@ function noticeId(href, title) {
 }
 
 function expiry(notice) {
+  if (trimetOffer(notice)) return '2026-12-31';
   let through = notice.date;
   for (let days = 1; days < 14; days++) {
     const next = new Date(Date.parse(notice.date) + days * day).toISOString().slice(0, 10);
@@ -72,7 +75,7 @@ function validNotice(n) {
     typeof n.date === 'string' && timely(n, n.date) && !duplicate(seedKeys, n));
 }
 
-function scan(snapshot, now) {
+function scan(snapshot, now, trace) {
   const { generatedAt, items } = snapshot || {};
   const age = now.getTime() - Date.parse(generatedAt);
   if (snapshot?.version !== 1 || !Array.isArray(items) || items.length > maxItems || !(age >= 0 && age < day)) {
@@ -82,15 +85,22 @@ function scan(snapshot, now) {
   const seen = new Set();
   const unavailable = new Set((Array.isArray(snapshot.sources) ? snapshot.sources : [])
     .filter(s => s?.unavailable || s?.skipped || s?.httpStatus === 403).map(s => s.id));
-  for (const item of items) {
-    if (unavailable.has(item?.publisher)) continue;
+  for (const [index, item] of items.entries()) {
+    const skip = code => trace?.skip(index, code);
+    if (unavailable.has(item?.publisher)) { skip('source_unavailable'); continue; }
+    if (item?.checkedAt !== generatedAt) { skip('cached'); continue; }
     const publisher = publishers.find(p => p.id === item?.publisher);
     // The official ticker can display a cached item during outages. The desk cannot publish from it.
-    if (!publisher || item.checkedAt !== generatedAt || typeof item.url !== 'string' ||
-      typeof item.title !== 'string' || !timely(item, eastern.format(now))) continue;
+    if (!publisher || typeof item.url !== 'string' || typeof item.title !== 'string') { skip('invalid_notice'); continue; }
+    if (!timely(item, eastern.format(now))) { skip('outside_window'); continue; }
     const n = { id: noticeId(item.url, item.title), title: item.title, href: item.url, date: item.date,
       category: item.category, publisher: publisher.name, publisherId: publisher.id, checkedAt: item.checkedAt };
-    if (!validNotice(n) || duplicate(seen, n)) continue;
+    if (!validNotice(n)) {
+      const known = storyUrl(publisher, n.href) === n.href && duplicate(seedKeys, n);
+      skip(known ? 'already_covered' : 'invalid_notice'); continue;
+    }
+    if (duplicate(seen, n)) { skip('duplicate'); continue; }
+    trace?.link(n, index);
     identity(n.href, n.title).forEach(k => seen.add(k));
     notices.push(n);
   }
@@ -103,7 +113,11 @@ function available(state, notices) {
 }
 
 function publicEntry(item, today) {
-  const { notice, published, through, id } = item;
+  const { notice, published, id } = item;
+  // A v2 record saved before deployment used the generic 14-day display
+  // window. Keep that record readable and project only the shorter date.
+  const through = notice && trimetOffer(notice) && item.through === '2027-01-11'
+    ? expiry(notice) : item.through;
   if (item.status !== 'published' || !validNotice(notice) || id !== notice.id ||
     typeof published !== 'string' || !timely({ date: published, title: '' }, published) ||
     published < notice.date || published > today || through !== expiry(notice) || published > through ||
@@ -172,11 +186,15 @@ function publish(state, item, notices, now, automatic, reviewed = false) {
     // A different report may have been approved while the writer was running.
     const recent = coverage(state.items, now, item.id);
     const { title, category, publisherId } = item.notice;
-    if (recent.matches(title, category, publisherId) || recent.matches(item.copy.title, category, publisherId) ||
+    if (holidayPeer(state.items, item.notice) || recent.matches(title, category, publisherId) || recent.matches(item.copy.title, category, publisherId) ||
       recent.hasBody(item.sourceDigest) || recent.reused(item.copy)) {
       throw new DeskError('Possible repeat of an existing story. Check for a material change before publishing.');
     }
   }
+  if (trimetOffer(item.notice) && !item.published && eastern.format(now) > expiry(item.notice)) {
+    throw new DeskError('This one-night fare offer has expired.');
+  }
+  item.through = expiry(item.notice);
   item.published ||= eastern.format(now);
   item.status = 'published';
   item.autoPublished = automatic;
@@ -240,49 +258,95 @@ async function edit(command, store, now = new Date()) {
 }
 
 function sensitive(n) {
-  return n.publisherId === 'state' || n.category === 'Travel Alerts' ||
+  return burning(n) || n.publisherId === 'state' || n.category === 'Travel Alerts' ||
     /\b(emergency|evacuat\w*|fatal\w*|death|injur\w*|warnings?|hurricane|wildfires?|flood\w*|shooting|visas?|advisory|advisories|ground stop|safety)\b/i.test(n.title);
 }
 
 // Only reprocess holds associated with a specific parser or fact-check fix.
 // A rule change must be explicit. A new scan alone never retries a rejection.
-const rulesVersion = 2;
+const rulesVersion = 3;
+function retryableSource(code) {
+  // Only a new verified scan of the same notice provides evidence of recovery.
+  return /^(?:source_fetch|source_http_(?:403|408|429|5\d\d))$/.test(code);
+}
 function fixApplies(item, notice) {
   if (!item || item.status !== 'draft' || item.attempt || item.published || item.autoPublished ||
-    item.diagnostic?.retry || (item.rulesVersion || 1) >= rulesVersion ||
-    item.notice.checkedAt >= notice.checkedAt ||
+    item.diagnostic?.retry || !(Date.parse(item.notice.checkedAt) < Date.parse(notice.checkedAt)) ||
     !['id', 'date', 'href', 'title', 'category', 'publisherId'].every(k => item.notice[k] === notice[k])) return false;
-  const weak = item.reason === 'Insufficient evidence or practical value for travelers.';
-  const facts = item.reason === 'Check unsupported facts, figures or restrictions.';
-  return (weak && !item.copy && !item.sourceDigest && !item.aiDrafted) ||
-    (facts && !!item.copy && item.aiDrafted && !!item.sourceDigest);
+  const empty = !item.copy && !item.sourceDigest && !item.aiDrafted;
+  if (item.diagnostic?.stage === 'source' && empty && item.diagnostic.retry === false &&
+      [2, rulesVersion].includes(item.rulesVersion)) {
+    if (retryableSource(item.diagnostic.code)) return true;
+    // v2 read a reporting hotline as a warning. Re-read the complete page.
+    // No other risk decision, model rejection or edited draft is reopened.
+    return item.rulesVersion === 2 && item.diagnostic.code === 'risk' && trimetOffer(notice);
+  }
+  if ((item.rulesVersion || 1) >= 2 || item.diagnostic) return false;
+  return (item.reason === 'Insufficient evidence or practical value for travelers.' && empty) ||
+    (item.reason === 'Check unsupported facts, figures or restrictions.' &&
+      !!item.copy && item.aiDrafted && !!item.sourceDigest);
 }
 
-function timelyForAutomation(n, now) {
+function ageBlock(n, now) {
   const age = +now - Date.parse(n.checkedAt);
   const days = Date.parse(eastern.format(now)) - Date.parse(n.date);
-  return age >= 0 && age < 3600000 && days >= 0 && days <= 2 * day && !sensitive(n);
+  if (!(days >= 0 && days <= 2 * day) || (trimetOffer(n) && eastern.format(now) > '2026-12-31')) return 'outside_window';
+  if (!(age >= 0 && age < 3600000)) return 'source_stale';
+}
+function timelyForAutomation(n, now) {
+  return !ageBlock(n, now) && !sensitive(n);
+}
+function holidayPeer(items, n) {
+  return items.some(i => i.id !== n.id && (i.status === 'published' || i.status === 'withdrawn' || i.attempt || i.copy || i.sourceDigest) &&
+    sameHolidayDeal(n, i.notice));
 }
 
-async function candidate(state, store, now, denied, visited) {
-  const { notices } = scan(state.snapshot, now);
-  const eligible = notices.filter(n => !visited.has(n.id) && !denied.has(n.publisherId) &&
-    timelyForAutomation(n, now) && !state.dismissed?.some(r => r.id === n.id && r.date === n.date));
+// Evaluate the snapshot in priority order but retain the original index in the
+// private trace. No IDs, text, source URLs or model responses in public counts.
+async function candidate(state, store, now, denied, visited, trace) {
+  const { notices } = scan(state.snapshot, now, trace);
   const byId = new Map(state.items.map(item => [item.id, item]));
-  for (const notice of eligible) {
-    const held = byId.get(notice.id);
-    if (!fixApplies(held, notice) || !await store.automatedHold(held.id, state)) continue;
-    const recent = coverage(state.items, now, held.id);
-    if (!recent.matches(notice.title, notice.category, notice.publisherId) &&
-      available({ items: state.items.filter(row => row.id !== held.id) }, [notice]).length) {
-      return { notice, recent, held };
-    }
-  }
+  const existing = new Set(state.items.flatMap(item => identity(item.notice.href, item.notice.title)));
   const recent = coverage(state.items, now);
-  const notice = available(state, eligible).find(n => !recent.matches(n.title, n.category, n.publisherId));
-  return notice ? { notice, recent } : null;
+  let best;
+  const editors = [];
+  for (const notice of notices.sort((a,b) => priority(b) - priority(a))) {
+    if (visited.has(notice.id)) continue;
+    const mark = (code, stage = 'selection') => trace?.mark(notice, code, stage);
+    const held = byId.get(notice.id);
+    if (denied.has(notice.publisherId)) { mark('blocked_source', 'source'); continue; }
+    if (state.dismissed?.some(r => r.id === notice.id && r.date === notice.date)) { mark('dismissed'); continue; }
+    if (held?.status === 'published') { mark('already_published'); continue; }
+    if (held?.status === 'withdrawn') { mark('withdrawn'); continue; }
+    const expired = ageBlock(notice, now);
+    if (expired) { mark(expired); continue; }
+    if (holidayPeer(state.items, notice)) { mark('already_covered'); continue; }
+    if (!held && (duplicate(existing, notice) || recent.matches(notice.title, notice.category, notice.publisherId))) {
+      mark('already_covered'); continue;
+    }
+    if (sensitive(notice)) {
+      mark('risk','preflight');
+      // Never send excluded subjects to the model. A blank source card can
+      // only be completed by an editor. Keep the State advisory ticker separate.
+      if (!held && notice.publisherId !== 'state' && (state.mode === 'auto' || burning(notice))) editors.push(notice);
+      continue;
+    }
+    let prior = recent;
+    if (held) {
+      if (!fixApplies(held, notice) || !await store.automatedHold(held.id, state)) {
+        mark(held.attempt ? 'processing' : 'existing_draft'); continue;
+      }
+      prior = coverage(state.items, now, held.id);
+      if (prior.matches(notice.title, notice.category, notice.publisherId) ||
+        !available({ items: state.items.filter(row => row.id !== held.id) }, [notice]).length) {
+        mark('already_covered'); continue;
+      }
+    }
+    mark('ready');
+    best ||= { notice, recent: prior, held };
+  }
+  return { best, editor: editors[0] };
 }
-
 async function quotaBlock(store, state, now, limits) {
   const counts = await store.publicationCounts(state.revision, eastern.format(now));
   if (counts.month >= limits.monthlyLimit) return 'Monthly auto-publication limit reached.';
@@ -300,37 +364,57 @@ function activeJob(state, job, now) {
 
 // One durable start per distinct eligible notice. Publication quota is
 // consumed only by the journal insert that also makes the story public.
-async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}, onDenied = async () => {}) {
+async function runDesk(writer, store, clock = () => new Date(), ensureLease = async () => {}, onDenied = async () => {}, trace) {
   const denied = new Set();
   const visited = new Set();
-  if (!configured()) return;
   const initial = await store.read();
-  if (initial.mode === 'manual') return;
-  const limits = generationLimits();
+  if (initial.mode === 'manual') return trace?.stop('manual');
+  if (!configured()) return trace?.stop('configuration');
+  let limits;
+  try { limits = generationLimits(); }
+  catch (error) { trace?.stop('configuration'); throw error; }
   let technicalFailures = 0;
   while (visited.size < maxItems) {
     await ensureLease();
-    let job;
+    let job, queued;
     await store.change(async state => {
       const start = clock();
       if (state.mode !== initial.mode || state.modeRevision !== initial.modeRevision ||
-        state.snapshot?.generatedAt !== initial.snapshot?.generatedAt) return;
-      const selected = await candidate(state, store, start, denied, visited);
-      if (!selected || (state.mode === 'auto' && await quotaBlock(store, state, start, limits))) return;
+        state.snapshot?.generatedAt !== initial.snapshot?.generatedAt) return trace?.stop('job_changed');
+      const { best: selected, editor } = await candidate(state, store, start, denied, visited, trace);
+      // Save sensitive notices as blank source cards independently of
+      // model availability, the publication quota and later circuit breaks.
+      if (editor) {
+        const at = start.toISOString();
+        const row = draft(editor, at);
+        row.reason = 'Sensitive subject. Check the official notice and conditions manually. No model call.';
+        row.diagnostic = { stage: 'preflight', code: 'risk', next: 'editor_review', retry: false };
+        state.items.unshift(row);
+        queued = row;
+        return { action: 'draft', id: row.id, at, diagnostic: { ...row.diagnostic, reason: row.reason } };
+      }
+      if (!selected) return;
+      if (state.mode === 'auto' && await quotaBlock(store, state, start, limits)) return trace?.stop('quota');
       const { notice, recent, held } = selected;
       const at = start.toISOString();
       const item = held || draft(notice, at);
       if (!held) state.items.unshift(item);
       item.updatedAt = at;
       item.notice = notice;
+      item.through = expiry(notice);
       item.rulesVersion = rulesVersion;
-      item.diagnostic = { stage: 'processing', code: 'started', retry: !!held };
+      item.diagnostic = { stage: 'processing', code: 'started', next: 'wait_for_result', retry: !!held };
       item.reason = 'Processing or interrupted. A completed independent review is required.';
       item.attempt = randomUUID();
       job = { notice, recent, attempt: item.attempt, mode: state.mode, modeRevision: state.modeRevision,
         retry: !!held, existingCopy: held?.copy || null };
       return { action: 'start', at, id: item.id };
     });
+    if (queued) {
+      visited.add(queued.id);
+      trace?.editor(queued.notice);
+      continue;
+    }
     if (!job) return;
     const { notice, recent } = job;
     visited.add(notice.id);
@@ -356,7 +440,7 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
           const now = clock();
           if (!activeJob(current, job, now)) return false;
           const live = coverage(current.items, now, notice.id);
-          if (live.hasBody(sourceDigest) || live.matches(notice.title, notice.category, notice.publisherId)) return false;
+          if (holidayPeer(current.items, notice) || live.hasBody(sourceDigest) || live.matches(notice.title, notice.category, notice.publisherId)) return false;
           if (pendingCopy && (live.matches(pendingCopy.title, notice.category, notice.publisherId) ||
             live.reused(pendingCopy))) return false;
           return current.mode !== 'auto' || !await quotaBlock(store, current, now, limits);
@@ -414,8 +498,13 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
       if (item.status === 'published') {
         delete item.diagnostic;
         return { at: item.updatedAt, id: item.id, action: 'auto publish',
-          ...(job.retry && { diagnostic: { stage: 'publication', code: 'published', retry: true,
+          ...(job.retry && { diagnostic: { stage: 'publication', code: 'published', next: 'none', retry: true,
             reason: 'Rechecked and published after a rule fix.' } }) };
+      }
+      if (safeCode(diagnostic.code) !== 'unknown') {
+        diagnostic.next = nextFor(diagnostic.code, !job.retry && stage === 'source' &&
+          !item.copy && !item.sourceDigest && retryableSource(diagnostic.code));
+        if (job.retry && retryableSource(diagnostic.code)) diagnostic.next = 'editor_review';
       }
       item.diagnostic = diagnostic;
       return { at: item.updatedAt, id: item.id, action: 'draft', diagnostic: { ...diagnostic, reason: item.reason } };
@@ -430,8 +519,8 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
         if (!(error instanceof DeskError) || error.status !== 409 || retry >= 2) throw error;
       }
     }
-    technicalFailures = technical ? technicalFailures + 1 : 0;
-    if (stop || technicalFailures >= 3) return;
+    if (stage !== 'source') technicalFailures = technical ? technicalFailures + 1 : 0;
+    if (stop || technicalFailures >= 3) return trace?.stop('circuit_breaker');
   }
 }
 
@@ -451,4 +540,4 @@ async function readPublic(store, now = new Date()) {
   return { version: 1, published: publishedStories(state, now), snapshot };
 }
 
-module.exports = { readPublic, dashboard, edit, runDesk, validateCopy, validNotice, expiry, publicEntry };
+module.exports = { noticeId, readPublic, dashboard, edit, runDesk, validateCopy, validNotice, expiry, publicEntry };

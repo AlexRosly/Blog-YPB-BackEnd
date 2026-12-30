@@ -10,7 +10,7 @@ const { eastern } = require('../travel-news/newsRules');
 function travelNewsRouter(getDatabase) {
   const router = express.Router();
   let cached;
-  let usageCache;
+  let usageCache, flowCache;
   const store = () => {
     const db = getDatabase();
     if (!db) throw new DeskError('Travel News database unavailable.', 503);
@@ -30,6 +30,18 @@ function travelNewsRouter(getDatabase) {
       const clock = new Date();
       const today = eastern.format(clock);
       const key = (top?._id || 0) + ':' + today;
+      if (req.query.view === 'diagnostics') {
+        // Selection metadata can arrive after the final journal revision.
+        if (flowCache?.key !== key || +clock >= flowCache.until) {
+          flowCache = { key, until: +clock + 15000, value: db.diagnostics(top) };
+        }
+        const entry = flowCache;
+        try { return res.json({ ...await entry.value, asOf: clock.toISOString() }); }
+        catch (error) {
+          if (flowCache === entry) flowCache = undefined;
+          throw error;
+        }
+      }
       if (req.query.view === 'usage') {
         // Share one in-flight read per revision and NY day. A stats failure
         // must not replace the news cache or turn into zero usage.
