@@ -2,14 +2,14 @@
 
 const { randomUUID, createHash } = require('node:crypto');
 const { DeskError } = require('./store.js');
-const { checkedPhoto } = require('./newsPhotoRules');
+const { checkedCover, localCover } = require('./newsCovers');
 const { eastern, words, identity, timely, storyUrl } = require('./newsRules.js');
 const publishers = require('./newsPublishers.json');
 const { maxItems, generationLimits } = require('./newsCapacity');
 const { coverage } = require('./newsCoverage');
 const originalSources = require('./travelNewsSources.json');
 
-const { priority, trimetOffer, sameHolidayDeal, burning } = require('./newsPriority');
+const { publicationOrder, trimetOffer, sameHolidayDeal, burning } = require('./newsPriority');
 const { nextFor, safeCode } = require('./newsReason');
 const modes = ['manual', 'draft', 'auto'];
 const categories = ['Flights', 'Travel Alerts', 'Destinations', 'National Parks', 'Travel Deals'];
@@ -112,6 +112,16 @@ function available(state, notices) {
   return notices.filter(n => !duplicate(seen, n));
 }
 
+// Resolve trusted IDs on the server. Neither clients nor the model can
+// submit a destination URL. The existing editor only posts the copy.
+const paragraphHash = p => createHash('sha256').update(p).digest('hex');
+function referencesFor(item) {
+  if (!item.contextId || !item.contextHash || !item.copy ||
+    !item.copy.sections.some(s => s.paragraphs.some(p => paragraphHash(p) === item.contextHash))) return {};
+  const ref = require('./newsContext').referenceFor(item.contextId, item.notice, item.copy);
+  return ref ? { references: [ref] } : {};
+}
+
 function publicEntry(item, today) {
   const { notice, published, id } = item;
   // A v2 record saved before deployment used the generic 14-day display
@@ -125,8 +135,8 @@ function publicEntry(item, today) {
     (item.autoPublished && (!item.aiDrafted || item.reason !== '' || sensitive(notice)))) return null;
   const { title, summary, country, sections, description } = validateCopy(item.copy);
   const { category, publisher: name, href, date } = notice;
-  const licensed = process.env.TRAVEL_NEWS_PHOTOS_ENABLED !== 'false' &&
-    /^[0-9a-f]{64}$/.test(item.photoEvidence?.sha256) && checkedPhoto(item.photo, notice);
+  const cover = process.env.TRAVEL_NEWS_PHOTOS_ENABLED !== 'false' &&
+    checkedCover(item.photo, item.photoEvidence, item);
   const link = category === 'Flights'
     ? { kind: 'flights', label: 'Check airports and flights', href: '/live-flights-map' }
     : { kind: 'weather', label: 'Check your local forecast', href: '/global-weather' };
@@ -135,11 +145,10 @@ function publicEntry(item, today) {
       id, title, summary, country, category, published, through, format: 'news',
       aiDrafted: item.aiDrafted, autoPublished: item.autoPublished,
       source: { name, href, date, updated: notice.publisherId === 'state' },
-      photo: licensed || { src: '/social/travel-resources.png', alt: 'The Wandered Travel Resources',
-        credit: 'The Wandered', href: '/authors#travel-news-policy' },
+      photo: cover || localCover(item),
       links: [link],
     },
-    details: { description, sections },
+    details: { description, sections, ...referencesFor(item) },
   };
 }
 
@@ -159,7 +168,8 @@ async function dashboard(store, now = new Date()) {
   const state = await store.read();
   const feed = scan(state.snapshot, now);
   return { revision: state.revision, quotaMetric: 'autoPublished', mode: state.mode, configured: configured(),
-    items: state.items.map(({ attempt, sourceDigest, photoEvidence, ...item }) => item),
+    items: state.items.map(({ attempt, sourceDigest, photoEvidence, photoSubjects, contextId, contextHash, ...item }) =>
+      ({ ...item, ...referencesFor({ ...item, contextId, contextHash }) })),
     notices: available(state, feed.notices), events: state.events, lastScan: feed.lastScan };
 }
 
@@ -235,6 +245,11 @@ async function edit(command, store, now = new Date()) {
       if (action === 'save') {
         if (item.status === 'published') throw new DeskError('Withdraw the report before editing.');
         item.copy = validateCopy(command.copy);
+        if (!referencesFor(item).references) {
+          delete item.contextId;
+          delete item.contextHash;
+        }
+        delete item.photoSubjects;
         // Reassess image relevance if a corrected text is published later.
         if (item.photoEvidence) {
           delete item.photo;
@@ -310,7 +325,7 @@ async function candidate(state, store, now, denied, visited, trace) {
   const recent = coverage(state.items, now);
   let best;
   const editors = [];
-  for (const notice of notices.sort((a,b) => priority(b) - priority(a))) {
+  for (const notice of notices.sort(publicationOrder)) {
     if (visited.has(notice.id)) continue;
     const mark = (code, stage = 'selection') => trace?.mark(notice, code, stage);
     const held = byId.get(notice.id);
@@ -419,7 +434,7 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
     const { notice, recent } = job;
     visited.add(notice.id);
     await ensureLease();
-    let sourceDigest;
+    let sourceDigest, photoSubjects, contextId, contextHash;
     let copy = null;
     let reason = 'The writer returned no approved report.';
     let stage = 'writer';
@@ -446,7 +461,17 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
           return current.mode !== 'auto' || !await quotaBlock(store, current, now, limits);
         } });
       if (result.sourceDenied === true) denied.add(notice.publisherId);
-      else if (result.copy) copy = validateCopy(result.copy);
+      else if (result.copy) {
+        copy = validateCopy(result.copy);
+        if (!result.reason && typeof result.contextId === 'string' &&
+          typeof result.contextParagraph === 'string' &&
+          copy.sections.some(s => s.paragraphs.includes(result.contextParagraph)) &&
+          require('./newsContext').referenceFor(result.contextId, notice, copy)) {
+          contextId = result.contextId;
+          contextHash = paragraphHash(result.contextParagraph);
+        }
+        if (!result.reason) photoSubjects = require('./newsPhotoRules').groundedSubjects(result.photoSubjects, copy);
+      }
       if (typeof result.reason === 'string' && (copy || result.reason)) reason = result.reason.slice(0, 240);
       stage = result.stage || stage;
       code = result.code || code;
@@ -477,7 +502,12 @@ async function runDesk(writer, store, clock = () => new Date(), ensureLease = as
       item.updatedAt = now.toISOString();
       item.reason = reason;
       let diagnostic = { stage, code, retry: job.retry };
+      delete item.photoSubjects;
+      delete item.contextId;
+      delete item.contextHash;
       if (copy && !reason) {
+        if (contextId) Object.assign(item, { contextId, contextHash });
+        if (photoSubjects?.length) item.photoSubjects = photoSubjects;
         diagnostic = { stage: 'publication', code: 'ready', retry: job.retry };
         if (!active) {
           item.reason = 'Mode or source scan changed, or verification expired. Review the draft manually.';

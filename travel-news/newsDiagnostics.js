@@ -6,6 +6,17 @@ const { maxItems } = require('./newsCapacity');
 const publishers = new Set(require('./newsPublishers.json').map(p => p.id));
 const number = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 
+// A separate allowlist at both write and read boundaries. Never include a
+// search query, source URL, internal ID, exception or a thumbnail fingerprint.
+const photoFields = ['checked', 'attached', 'noMatch', 'changed', 'failed', 'deferred', 'duplicate',
+  'reviewed', 'search', 'category', 'openverse', 'wikidata', 'commons', 'publisher', 'illustrated',
+  'lookups', 'noSubject', 'duplicates', 'sourceMatches', 'unverified', 'indexErrors',
+  'sourceErrors', 'assetErrors', 'imageAttempts', 'imageErrors', 'waiting'];
+function photoTotals(raw) {
+  if (!raw || typeof raw !== 'object' || !['complete', 'failed'].includes(raw.status)) return null;
+  return { status: raw.status, ...Object.fromEntries(photoFields.map(k => [k, number(raw[k])])) };
+}
+
 // This trace records *selection* only. Starts and outcomes always come from the
 // committed journal, even when a worker loses its lease or crashes mid-report.
 function selectionTrace(snapshot) {
@@ -54,6 +65,7 @@ function rollup(scan, events, trace, closed) {
     generatedAt: new Date(snapshot.generatedAt).toISOString(),
     status: selections ? (trace.complete ? 'complete' : 'partial') : scan.flowVersion === 1 ?
       (closed ? 'interrupted' : 'pending') : 'legacy',
+    covers: photoTotals(trace?.covers),
     intake: intake(snapshot.sources), found: snapshot.items.length,
     eligible: selections ? 0 : null, rejected: selections ? 0 : null, deferred: selections ? 0 : null,
     started: starts.length, drafts: 0, published: 0, unresolved: 0, technical: 0, editorial: 0,
@@ -112,11 +124,11 @@ async function diagnostics(collection, top) {
         'event.diagnostic.reason': 1 }, maxTimeMS: 3500,
     }).sort({ _id: 1 }).toArray(),
     collection.find({ _id: { $in: scans.map(s => 'flow:' + s.snapshot.generatedAt) } },
-      { projection: { complete: 1, rows: 1 }, maxTimeMS: 3500 }).toArray(),
+      { projection: { complete: 1, rows: 1, covers: 1 }, maxTimeMS: 3500 }).toArray(),
   ]);
   const cycles = scans.map((s, i) => rollup(s,
     events.filter(e => e._id > s._id && e._id < (i ? scans[i - 1]._id : high + 1)),
     traces.find(t => t._id === 'flow:' + s.snapshot.generatedAt), !!i));
   return { version: 1, cycles };
 }
-module.exports = { diagnostics, selectionTrace };
+module.exports = { diagnostics, selectionTrace, photoTotals };

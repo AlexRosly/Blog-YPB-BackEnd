@@ -68,7 +68,9 @@ test('fixed editorial stories participate without spending a slot; updates and o
   ]);
   const jobs = [];
   await runDesk(async item => { jobs.push(item.url.slice(-1)); return { reason: 'Offline' }; }, store, clock);
-  assert.deepEqual(jobs, ['2', '3', '4']);
+  // Story 1 was already covered. The distinct 2028 and United Singapore
+  // stories precede the equally urgent Sydney story, without losing it.
+  assert.deepEqual(jobs, ['2', '4', '3']);
   await checkUsage(store, 3, 0);
 });
 

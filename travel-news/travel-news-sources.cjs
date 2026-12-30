@@ -2,6 +2,7 @@
 const { JSDOM, VirtualConsole } = require('jsdom');
 const hawaiiDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Pacific/Honolulu' });
 
+const adapters = require('./regionalFeeds');
 const sources = require('./newsPublishers.json');
 
 const { clean, words, storyUrl, eastern } = require('./newsRules.js');
@@ -17,7 +18,7 @@ function calendarDate(year, month, day) {
 function publication(value) {
   const s = clean(value);
   const iso = /^(\d{4})-(\d\d)-(\d\d)(T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d))?$/.exec(s);
-  const rfc = /^(?:[A-Za-z]{3}, )?(\d\d?) ([A-Za-z]{3}) (\d{4})( \d\d:\d\d:\d\d (?:GMT|UTC|[+-]\d{4}))?$/.exec(s);
+  const rfc = /^(?:[A-Za-z]{3}, )?(\d\d?) ([A-Za-z]{3,9}) (\d{4})( \d\d:\d\d:\d\d (?:GMT|UTC|[+-]\d{4}))?$/.exec(s);
   const us = /^(?:[A-Za-z]+, )?([A-Za-z]+) (\d\d?), (\d{4})$/.exec(s);
   const month = name => months.findIndex(m => [m, m.slice(0, 3)].includes(name.toLowerCase())) + 1;
   let date;
@@ -31,6 +32,18 @@ function publication(value) {
 }
 
 function parseFeed(source, body) {
+  const adapter = adapters[source.id];
+  if (adapter?.parseFeed) {
+    const entries = adapter.parseFeed(source, body, publication);
+    if (!Array.isArray(entries) || !entries.length) throw new Error('No releases found');
+    return entries.map(row => {
+      const title = clean(row?.title);
+      const url = storyUrl(source, row?.url);
+      const date = publication(row?.date)?.date;
+      const time = row?.time;
+      return { title, url, date, ...(Number.isFinite(time) ? { time } : {}) };
+    });
+  }
   if (source.id === 'doi') {
     const dom = new JSDOM(body, { virtualConsole: new VirtualConsole() });
     try {
@@ -75,6 +88,8 @@ function classify(source, title) {
   if (/\b(award|superintendent|employee|employees|leadership|investment|anniversary|committee|volunteer|volunteers|job|hiring|appointed|grants|groundbreaking|contract|proposes fine|enforcement|lessons)\b/.test(text)) return null;
   if (source.kind && /\b(shelters?|warming centers?|service changes?|warnings?|evacuation|emergency|waivers?|cancellations?|delays?|ground stop|disruption\w*|closures?|closed|suspend\w*|suspension|weather|advisory|advisories|storms?|noreaster|flexible options|modified schedules?|service alerts?|rider alert|detours?|temporary|travel tips|travel restrictions)\b/.test(text)) return 'Travel Alerts';
   if (/\b(fare sale|fare discount|deals?|discounts?|promo code|kids ride free|free admission|fee free|free rides?|percent off|passes on sale)\b/.test(text)) return 'Travel Deals';
+  const special = adapters[source.id]?.classify?.(text, source);
+  if (special !== undefined) return special;
   if (source.kind === 'transit') {
     if (/\b(free transit|ride free|fare free|free fares?)\b/.test(text)) return 'Travel Deals';
     if (/\b(schedule changes?|service changes?|holiday schedules?|service adjustments?|reduced service|bus bridge)\b/.test(text)) return 'Travel Alerts';
@@ -114,6 +129,7 @@ function classify(source, title) {
 
 // Selectors are fixed in code, never supplied by an RSS item or a redirect.
 function headlineSelector(id) {
+  if (adapters[id]?.heading) return adapters[id].heading;
   if (id === 'unipress') return 'article h2.entry-title';
   if (id === 'hyatt' || id === 'vail') return '.wd_title';
   if (id === 'ridemetrolink') return '.blog-article h2';
@@ -122,6 +138,7 @@ function headlineSelector(id) {
 }
 
 function publishedOnPage(d, id) {
+  if (adapters[id]?.published) return adapters[id].published(d, publication);
   if (id === 'septa') return publication(d.querySelector('article time.entry-date.published')?.dateTime);
   if (id === 'vatravel') return publication(d.querySelector('article time.entry-time')?.dateTime);
   if (id === 'hyatt') return publication(d.querySelector('.wd_date')?.textContent);
@@ -146,6 +163,7 @@ function verifyPage(source, item, page) {
   const dom = new JSDOM(page.body, { virtualConsole: new VirtualConsole() });
   try {
     const d = dom.window.document;
+    adapters[source.id]?.hydrate?.(d);
     const described = selector => clean(d.querySelector(selector)?.textContent);
     if (source.id === 'state') {
       // State's rel=canonical can point at the generic destination template.
@@ -167,6 +185,7 @@ function verifyPage(source, item, page) {
     if (source.id === 'faa') return publication(described('.mb-4'))?.date === item.date;
     const canonical = d.querySelector('link[rel="canonical"]')?.getAttribute('href');
     if (canonical && storyUrl(source, canonical)?.replace(/\/$/, '') !== storyUrl(source, page.url)?.replace(/\/$/, '')) return false;
+    if (adapters[source.id]?.verify) return adapters[source.id].verify(d, item, page, publication) === true;
     const published = publishedOnPage(d, source.id);
     if (source.kind && published?.time && item.time == null) return eastern.format(published.time) === item.date;
     return Boolean(published && (item.time != null && published.time != null

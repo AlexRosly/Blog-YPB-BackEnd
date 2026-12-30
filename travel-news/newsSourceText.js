@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { JSDOM, VirtualConsole } = require('jsdom');
+const adapters = require('./regionalFeeds');
 const { headlineSelector } = require('./travel-news-sources.cjs');
 const { clean, words } = require('./newsRules');
 
@@ -153,6 +154,7 @@ function extractArticle(html, title, publisher) {
   const dom = new JSDOM(html, { virtualConsole: new VirtualConsole() });
   try {
     const doc = dom.window.document;
+    adapters[publisher]?.hydrate?.(doc);
     const heading = Array.from(doc.querySelectorAll(headlineSelector(publisher))).find(h => words(h.textContent) === words(title));
     if (!heading) return reject('source_heading', 'The page no longer contains the verified headline.');
     const article = heading.closest('article');
@@ -164,7 +166,8 @@ function extractArticle(html, title, publisher) {
       scope.querySelectorAll('article.node--view-mode-full article.node--view-mode-card').forEach(node => node.remove());
     }
     let root;
-    const selector = bodySelectors[publisher];
+    const adapter = adapters[publisher];
+    const selector = adapter?.body || bodySelectors[publisher];
     if (selector) {
       const matches = doc.querySelectorAll(selector);
       if (matches.length !== 1 || matches[0].querySelector('article')) {
@@ -179,6 +182,7 @@ function extractArticle(html, title, publisher) {
         article || scope.querySelector('article') || (scope === doc ? doc.querySelector('main,[role="main"],#content') : scope);
     }
     if (!root) return reject('source_layout', 'No article body found in the publisher layout.');
+    if (adapter?.prepare) adapter.prepare(root);
     if (publisher === 'kingcounty' && !departureTimes(root)) {
       return reject('source_timetable', 'Cannot safely match departure times to route directions. Verify the timetable.');
     }
@@ -189,7 +193,7 @@ function extractArticle(html, title, publisher) {
       const last = root.lastElementChild;
       if (last?.matches('p') && words(last.textContent) === 'rss feed what is rss') last.remove();
     }
-    const body = ['nps', 'trimet'].includes(publisher) ? mixedText(root) : paragraphs(root, publisher);
+    const body = adapter?.mixed || ['nps', 'trimet'].includes(publisher) ? mixedText(root) : paragraphs(root, publisher);
     if (body.length > maxLength) {
       return reject('source_long', 'Source contains ' + body.length + ' characters after cleanup. Maximum ' + maxLength + '. No text was truncated.');
     }

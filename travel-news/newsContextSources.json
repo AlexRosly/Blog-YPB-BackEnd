@@ -1,0 +1,152 @@
+[
+  {
+    "id": "portland-max",
+    "label": "Travel Portland — MAX Light Rail",
+    "href": "https://www.travelportland.com/plan/max-light-rail/",
+    "publishers": ["trimet"],
+    "terms": [["TriMet","MAX"]],
+    "title": "MAX Light Rail",
+    "text": "TriMet offers a downloadable MAX system map with a full list of route stops on its website.",
+    "paragraphSha256": "454326c7d8a6d84bbce903d2bb369101249847b764f605c23c8e6fd2ffeced92"
+  },
+  {
+    "id": "vashon-water-taxi",
+    "label": "Visit Seattle — Vashon without a car",
+    "href": "https://www.visitseattle.org/things-to-do/day-trips/day-trips-without-a-car/",
+    "publishers": ["kingcounty"],
+    "terms": [["Vashon","Water Taxi"]],
+    "title": "Day Trips without a Car",
+    "text": "From downtown Seattle, the King County Water Taxi connects with a bus into town on Vashon Island.",
+    "paragraphSha256": "efc703914948e036f88a27031660cc6a80dafc70ff7006b0ce4021eeae25748a"
+  },
+  {
+    "id": "penang-transit",
+    "label": "Penang Global Tourism — Getting around Penang",
+    "href": "https://www.mypenang.gov.my/abt_png.php?id=WjRiaEVUSWxRdERPNzFRYnlxNEdBdz09",
+    "publishers": ["hyatt","hilton","whg"],
+    "terms": [["Hyatt Regency Penang"],["Penang","The Light City"],["Penang","George Town"]],
+    "title": "Getting Around Penang",
+    "text": "Bus transfers in Penang center on KOMTAR in George Town and Penang Sentral in Butterworth.",
+    "paragraphSha256": "047cdf874795d43a628abe0402c4c2e94d12ab1e1ba305193fe3ee80597a5b08"
+  },
+  {
+    "id": "pit-ground",
+    "label": "Pittsburgh International Airport — Ground transportation",
+    "href": "https://flypittsburgh.com/pittsburgh-international-airport/ground-transport/",
+    "publishers": ["pit","mia","tpa","delta","alaska","avelo","frontier","bna","reno","ict","lufthansa","schiphol","msy"],
+    "terms": [["Pittsburgh International Airport"]],
+    "title": "Ground Transportation",
+    "text": "Pittsburgh Regional Transit connects the airport with downtown Pittsburgh and Oakland via the Airport Flyer.",
+    "paragraphSha256": "dfaacbafa3d9d5f6b36464b9e5347cf76a6d71ee5b2a719ff5688f4e97265f60"
+  },
+  {
+    "id": "sea-link",
+    "label": "Visit Seattle — Travel and transportation",
+    "href": "https://visitseattle.org/explore/sustainable-travel-guide/",
+    "publishers": ["pit","mia","tpa","delta","alaska","avelo","frontier","bna","reno","ict","lufthansa","schiphol","msy"],
+    "terms": [["Seattle-Tacoma International Airport"],["SEA Airport","Seattle"]],
+    "title": "Sustainable Travel Guide",
+    "text": "Link light rail connects Seattle’s airport directly to downtown Seattle.",
+    "paragraphSha256": "39e602fc1ece87e058c76a3a7738db75eaa0fee56cff3154bd56b3289ad93581"
+  },
+  {
+    "id": "schiphol-train",
+    "label": "Amsterdam Airport Schiphol — Rail connections",
+    "href": "https://www.schiphol.nl/en/from-to-schiphol/by-public-transport/train/",
+    "publishers": ["pit","mia","tpa","delta","alaska","avelo","frontier","bna","reno","ict","lufthansa","schiphol","msy"],
+    "terms": [["Amsterdam Airport Schiphol"],["Schiphol Airport"],["Amsterdam Schiphol"]],
+    "title": "Schiphol",
+    "text": "At Schiphol, escalators and lifts lead to the train station beneath the terminal building.",
+    "paragraphSha256": "d182264c510efd6f19485cb967349b16c4e0388112b0eb7676c9ac0c05aac0c2"
+  },
+  {
+    "id": "rocky-gateways",
+    "label": "National Park Service — Rocky Mountain directions",
+    "href": "https://www.nps.gov/romo/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Rocky Mountain National Park"]],
+    "title": "Rocky Mountain National Park",
+    "text": "The park has two gateway communities. Estes Park is on the east and Grand Lake is on the west.",
+    "paragraphSha256": "fae7141dd11ef15f16890f870952ffa2c9be2b449ad2d4a1686612c24ce1b25d"
+  },
+  {
+    "id": "grand-canyon-village",
+    "label": "National Park Service — Grand Canyon directions",
+    "href": "https://www.nps.gov/grca/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Grand Canyon National Park"]],
+    "title": "Grand Canyon National Park",
+    "text": "Grand Canyon Village groups lodging, a visitor center and a historic district in the same area.",
+    "paragraphSha256": "5e75f496e2654d8123f1d7e501050e4262353c1afb0465b1bdb965d713305510"
+  },
+  {
+    "id": "shenandoah-gateways",
+    "label": "National Park Service — Shenandoah directions",
+    "href": "https://www.nps.gov/shen/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Shenandoah National Park"]],
+    "title": "Shenandoah National Park",
+    "text": "Shenandoah’s northern entrance is at Front Royal. Its southern entrance is near Waynesboro.",
+    "paragraphSha256": "add795ff5bf9ff5283e710fbfcf537a2950d08c33cfc7165f47c80cad07a9479"
+  },
+  {
+    "id": "arches-gateway",
+    "label": "National Park Service — Arches directions",
+    "href": "https://www.nps.gov/arch/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Arches National Park"]],
+    "title": "Arches National Park",
+    "text": "Moab, Utah, is south of the park entrance.",
+    "paragraphSha256": "fccae729b133df0c0ae347fd743dfed6faade284573ff68d03c2db1abc548107"
+  },
+  {
+    "id": "acadia-loop",
+    "label": "National Park Service — Acadia directions",
+    "href": "https://www.nps.gov/acad/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Acadia National Park"]],
+    "title": "Acadia National Park",
+    "text": "Acadia’s scenic loop starts at Hulls Cove Visitor Center and passes Sand Beach and Thunder Hole.",
+    "paragraphSha256": "a222d8fe81fda96393ac8e03570ce9c58a95bb32a18be0997c2bff5d2450bc36"
+  },
+  {
+    "id": "olympic-bus",
+    "label": "National Park Service — Olympic directions",
+    "href": "https://www.nps.gov/olym/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Olympic National Park"]],
+    "title": "Olympic National Park",
+    "text": "Clallam Transit links the Bainbridge Island Ferry Terminal with Port Angeles by bus.",
+    "paragraphSha256": "fb4eeaa48d1843d4d156fe310960bf4a39dfac5716d41b20780cc2d0e449b833"
+  },
+  {
+    "id": "yellowstone-air",
+    "label": "National Park Service — Yellowstone directions",
+    "href": "https://www.nps.gov/yell/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Yellowstone National Park"]],
+    "title": "Yellowstone National Park",
+    "text": "Airports serving Yellowstone include Bozeman in Montana, Jackson in Wyoming and Idaho Falls in Idaho.",
+    "paragraphSha256": "dc7fce46d328c22bb7cdfbb4317aa74173c3a3a8fc40e2ee9d270e56b3b01a65"
+  },
+  {
+    "id": "rainier-location",
+    "label": "National Park Service — Mount Rainier directions",
+    "href": "https://www.nps.gov/mora/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Mount Rainier National Park"]],
+    "title": "Mount Rainier National Park",
+    "text": "Mount Rainier lies in the west-central part of Washington state.",
+    "paragraphSha256": "2003d5886dd195a6bdf7e1bf36ec0ecf401b35f05cf48c61480f1aadeaa28590"
+  },
+  {
+    "id": "yosemite-location",
+    "label": "National Park Service — Yosemite directions",
+    "href": "https://www.nps.gov/yose/planyourvisit/directions.htm",
+    "publishers": ["nps","doi"],
+    "terms": [["Yosemite National Park"]],
+    "title": "Yosemite National Park",
+    "text": "Yosemite’s mountain terrain is part of California’s Sierra Nevada.",
+    "paragraphSha256": "7365f276422673405750084b02160b152bb075c01232db9c9b701ed51c466f60"
+  }
+]

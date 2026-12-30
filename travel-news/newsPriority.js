@@ -1,5 +1,7 @@
 'use strict';
-const transit = new Set(require('./newsPublishers.json').filter(p => p.kind === 'transit').map(p => p.id));
+const publishers = require('./newsPublishers.json');
+const singapore = new Set(publishers.filter(p => p.country === 'Singapore').map(p => p.id));
+const transit = new Set(publishers.filter(p => p.kind === 'transit').map(p => p.id));
 const { words } = require('./newsRules');
 
 // Priority only influences ordering. It cannot make an ineligible story eligible.
@@ -16,6 +18,16 @@ function priority(n) {
   if (/\b(reopen\w*|resum\w*|restore\w*|fare changes?|timed entry|reservations? required|shuttle|schedule changes?)\b/.test(title)) return 2;
   return n.category === 'Travel Deals' ? 1 : 0;
 }
+// Only break ties. Newer releases and time-critical notices from any
+// destination come first. The issuer location is never an article fact.
+function aboutSingapore(n) {
+  return singapore.has(n.publisherId || n.publisher) ||
+    /\b(singapore(?! airlines\b)|changi airport|sentosa|marina bay sands)\b/.test(words(n.title));
+}
+function publicationOrder(a, b) {
+  return priority(b) - priority(a) || b.date.localeCompare(a.date) ||
+    Number(aboutSingapore(b)) - Number(aboutSingapore(a));
+}
 function burning(n) {
   return /\b(pile burn\w*|burn piles?|prescribed (?:burn\w*|fire)|wildland fire|smoke advisory)\b/.test(words(n.title));
 }
@@ -30,4 +42,4 @@ function sameHolidayDeal(n, peer) {
     n.date.slice(0, 4) === peer.date.slice(0, 4);
 }
 
-module.exports = { priority, burning, trimetOffer, sameHolidayDeal };
+module.exports = { priority, publicationOrder, burning, trimetOffer, sameHolidayDeal };

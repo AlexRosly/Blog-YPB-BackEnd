@@ -17,10 +17,10 @@ const rss = rows => '<rss><channel>' + rows.map(([id, title, date = '2026-12-29'
 ).join('') + '</channel></rss>';
 const html = title => '<h1>' + title + '</h1><meta property="article:published_time" content="2026-12-29">';
 
-test('40 independent HTTPS publishers, useful changes, no corporate updates or generic guides', () => {
-  assert.equal(sources.length, 40);
+test('60 independent HTTPS publishers, useful changes, no corporate updates or generic guides', () => {
+  assert.equal(sources.length, 60);
   for (const makeKey of [s => s.id, s => s.name, s => new URL(s.url).origin]) {
-    assert.equal(new Set(sources.map(makeKey)).size, 40);
+    assert.equal(new Set(sources.map(makeKey)).size, sources.length);
   }
   for (const s of sources) {
     const url = new URL(s.url);

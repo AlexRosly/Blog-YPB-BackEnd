@@ -156,8 +156,12 @@ function createStore(db) {
   async function saveSelection(generatedAt, rows, complete) {
     await collection.insertOne({ _id: 'flow:' + generatedAt, rows, complete });
   }
+  async function saveCovers(generatedAt, report) {
+    const covers = require('./newsDiagnostics').photoTotals(report);
+    if (covers) await collection.updateOne({ _id: 'flow:' + generatedAt }, { $set: { covers } });
+  }
   const diagnostics = top => require('./newsDiagnostics').diagnostics(collection, top);
   const usage = (top, day) => usageReport(collection, top, day);
-  return { read, change, saveSnapshot, saveSelection, diagnostics, claim, renew, append, head, publicationCounts, automatedHold, readCooldowns, saveCooldowns, usage };
+  return { read, change, saveSnapshot, saveSelection, saveCovers, diagnostics, claim, renew, append, head, publicationCounts, automatedHold, readCooldowns, saveCooldowns, usage };
 }
 module.exports = { DeskError, createStore };

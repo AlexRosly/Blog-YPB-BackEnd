@@ -52,7 +52,7 @@ function modelResponse(data) {
   return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant', status: 'completed',
     content: [{ type: 'output_text', text: JSON.stringify(data) }] }] });
 }
-test('confirmed TriMet v2 source hold gets one fresh review under same ID, no photo needed, later scans inert', async t => {
+test('confirmed TriMet v2 source hold gets one fresh review under same ID, local illustration on outage, later scans inert', async t => {
   const { store, cycle } = await legacyHold(t);
   const calls = [];
   const writer = (notice, opts) => writeDraft(notice, { ...opts, now: next, fetcher: async (url, options) => {
@@ -70,7 +70,8 @@ test('confirmed TriMet v2 source hold gets one fresh review under same ID, no ph
   const [entry] = (await readPublic(store, next)).published;
   assert.equal(entry.story.id, noticeId(bus.url, bus.title));
   assert.equal(entry.story.through, '2026-12-31');
-  assert.equal(entry.story.photo.src, '/social/travel-resources.png');
+  assert.equal(entry.story.photo.provider, 'illustration');
+  assert.match(entry.story.photo.src, /^\/travel-news\/covers\/(rail|bus)\.webp$/);
   assert.equal(state.events[0].diagnostic.retry, true);
   await cycle(third, [bus], writer);
   assert.deepEqual(calls, ['travel_report','travel_review']);
@@ -247,4 +248,49 @@ test('a prior v2 manual draft of the exact offer remains visible with the shorte
   assert.equal(view.published[0].story.through,'2026-12-31');
   assert.equal(view.published[0].story.autoPublished,false);
   assert.equal((await store.usage(await store.head(),'2026-12-30')).month.used,0);
+});
+
+test('worker sends only numeric cover diagnostics for the matching scan and keeps the auto count', async t => {
+  const { db, store, cycle } = await init(t);
+  const { enrichPublished } = require('../../travel-news/newsPhotos');
+  await cycle(next,[bus],async()=>({copy,reason:''}),{
+    photos: async options => enrichPublished(db,{...options,reviewedOnly:true,
+      fetcher:async()=>{throw Error('unexpected network');}}),
+  });
+  const flow=await count(store);
+  assert.equal(flow.published,1);
+  assert.equal(flow.covers.status,'complete');
+  assert.deepEqual([flow.covers.checked,flow.covers.attached,flow.covers.reviewed,flow.covers.imageAttempts],[1,1,1,0]);
+  assert.doesNotMatch(JSON.stringify(flow.covers),/http|Truflip|TriMet|\.webp|sha256|visual/);
+  await cycle(third,[bus],async()=>{throw Error('duplicate');},{photos:async()=>{throw Error('private');}});
+  const {cycles}=await store.diagnostics(await store.head());
+  assert.equal(cycles[0].covers.status,'failed');
+  assert.equal(cycles[1].covers.reviewed,1);
+  assert.doesNotMatch(JSON.stringify(cycles),/private/);
+});
+
+test('a verified tip survives the journal and API, disappears after removal by the editor and never costs a second publication', async t => {
+  const { store, cycle } = await init(t);
+  const base = require('./fixtures/news-copy.cjs');
+  const report = { ...base, title: 'Sample Bay gets a weekend route from Pittsburgh International Airport' };
+  const paragraph = 'The Airport Flyer connects Oakland to the airport in Pittsburgh.';
+  const full = structuredClone(report);
+  full.sections[1].paragraphs.push(paragraph);
+  const write = async () => ({ copy: full, contextId: 'pit-ground', contextParagraph: paragraph, reason: '' });
+  await cycle(start, [other], write, { photos: async () => ({}) });
+  const first = (await readPublic(store, start)).published;
+  assert.equal(first.length, 1);
+  const entry = first[0];
+  assert.match(entry.details.references[0].href, /^https:\/\/flypittsburgh\.com\//);
+  assert.equal(entry.details.sections[1].paragraphs.at(-1), paragraph);
+  const ui = await dashboard(store, start);
+  assert.deepEqual(ui.items[0].references, entry.details.references);
+  assert.doesNotMatch(JSON.stringify([first, ui]), /contextId|contextHash|contextParagraph|paragraphSha256|travelerDecision|tipEvidence/);
+  assert.equal((await count(store)).published, 1);
+  const id = entry.story.id;
+  await edit({ action: 'withdraw', revision: ui.revision, id }, store, start);
+  const revision = (await dashboard(store, start)).revision;
+  await edit({ action: 'save', revision, id, copy: report, contextId: 'pit-ground', references: entry.details.references }, store, start);
+  assert.equal((await dashboard(store, start)).items[0].references, undefined);
+  assert.equal((await readPublic(store, start)).published.length, 0);
 });

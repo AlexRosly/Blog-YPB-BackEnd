@@ -22,7 +22,14 @@ async function refresh(store, run = collect, ensureLease = async () => {}) {
   return result;
 }
 
-async function tick(store, { run = collect, writer = writeDraft, photos, clock = () => new Date(), stopping = () => false } = {}) {
+// Optional background is fetched only by the scheduled server worker.
+function editorialWriter(item, options) {
+  const context = process.env.TRAVEL_NEWS_CONTEXT_ENABLED === 'false' ? undefined :
+    require('./newsContext').collectContext;
+  return writeDraft(item, { ...options, context });
+}
+
+async function tick(store, { run = collect, writer = editorialWriter, photos, clock = () => new Date(), stopping = () => false } = {}) {
   const owner = randomUUID();
   const ttl = 15 * minute;
   if (!await store.claim(owner, clock(), ttl)) return false;
@@ -77,11 +84,15 @@ async function tick(store, { run = collect, writer = writeDraft, photos, clock =
     // Publish first. A photo outage cannot turn a successful collection into
     // a failed cycle, trigger a second writing pass, or hide an article.
     if (photos && !stopping()) {
+      let totals = { status: 'failed' };
       try {
         await ensure();
         const report = await photos({ ensure, clock, blocked: blocked.map(entry => entry.id) });
+        totals = { ...report, status: 'complete' };
         if (report.checked) console.info('Travel News photos', report);
       } catch { console.warn('Travel News photos deferred. News publication is unaffected.'); }
+      try { await store.saveCovers(result.generatedAt, totals); }
+      catch { console.warn('Travel News cover diagnostics unavailable.'); }
     }
     return true;
   } finally {
@@ -122,7 +133,7 @@ async function main() {
   const cycle = async () => {
     timer = undefined;
     const photos = process.env.TRAVEL_NEWS_PHOTOS_ENABLED === 'false' ? undefined :
-      options => require('./newsPhotos').enrichPublished(client.db(), options);
+      options => require('./newsPhotos').enrichPublished(client.db(), { ...options, generate: true });
     try { await tick(store, { stopping: () => stopping, photos }); }
     catch { console.error('Travel News update incomplete. Check sources, database and configuration.'); }
     if (stopping) await client.close();

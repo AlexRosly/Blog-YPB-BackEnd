@@ -5,7 +5,7 @@
 const month = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/gi;
 const weekday = /\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?\b/gi;
 const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-const number = /(?:(?:(?:US|CA|AU|NZ|HK|SG|C|A)\$|[$€£¥])[ \t]*|[a-z]{2,3})?\d+(?:[.,:]\d+)*(?:[ \t]*(?:%|[ap]m\b))?/gi;
+const number = /(?:(?:(?:US|CA|AU|NZ|HK|SG|S|C|A)\$|[$€£¥฿])[ \t]*|[a-z]{2,3})?\d+(?:[.,:]\d+)*(?:[ \t]*(?:%|[ap]m\b))?/gi;
 const time = /\b(?:\d{1,2}:\d{2}(?:[ap]m)?|\d{1,2}[ap]m)\b/gi;
 
 function normalize(text) {
@@ -13,8 +13,16 @@ function normalize(text) {
     .replace(/\b(0?[1-9]|1[0-2])(?::([0-5]\d))?[ \t]*([ap])\.?m\b/gi,
       (_, h, m, ap) => Number(h) + ':' + (m || '00') + ap.toLowerCase() + 'm')
     .replace(/([ap]m)\.(?= (?:[a-z]|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*\b(?! at)))/g, '$1')
-    .replace(/\b(USD|CAD|AUD|NZD|EUR|GBP|JPY|CHF|CNY|INR|MXN)[ \t]+(?=\d)/gi, '$1')
-    .replace(/([$€£¥])[ \t]*(\d+)\.(\d{2})\b(?![.,]\d)/g, (_, sign, n, cents) =>
+    // Keep regional amounts distinct from an unqualified dollar or plain
+    // number. Match unambiguous local symbols and ISO codes, never convert.
+    .replace(/\b(?:S|SG)\$[ \t]*(?=\d)/g, 'SGD')
+    .replace(/\bRM[ \t]*(?=\d)/g, 'MYR')
+    .replace(/\bRp\.?[ \t]*(?=\d)/g, 'IDR')
+    .replace(/฿[ \t]*(?=\d)/g, 'THB')
+    .replace(/\b(\d+(?:[.,]\d+)*)[ \t]+(baht|ringgit|rupiah|Singapore dollars?)\b/gi, (_, n, unit) =>
+      (unit.toLowerCase().startsWith('singapore') ? 'SGD' : { baht:'THB', ringgit:'MYR', rupiah:'IDR' }[unit.toLowerCase()]) + n)
+    .replace(/\b(USD|CAD|AUD|NZD|EUR|GBP|JPY|CHF|CNY|INR|MXN|SGD|MYR|IDR|THB|HKD|AED|RM|Rp)[ \t]+(?=\d)/gi, '$1')
+    .replace(/([$€£¥฿])[ \t]*(\d+)\.(\d{2})\b(?![.,]\d)/g, (_, sign, n, cents) =>
       sign + n + (cents === '00' ? '' : '.' + cents))
     .replace(/(\d)[ \t]+percent\b/gi, '$1%')
     .replace(weekday, (full, name) => {
@@ -71,7 +79,7 @@ function facts(text) {
   }
   for (const m of text.matchAll(number)) {
     add('figure', m[0]);
-    if (!/[$€£¥]/.test(m[0])) continue;
+    if (!/[$€£¥฿]|^(?:SGD|MYR|THB|IDR|HKD|AED)/i.test(m[0])) continue;
     const before = text.slice(Math.max(0, m.index - 32), m.index);
     const after = text.slice(m.index + m[0].length, m.index + m[0].length + 32);
     const fare = before.match(/\b(one[ -]way|round[ -]trip)(?: fare)?(?: of| is| at| costs)? $/i)?.[1]

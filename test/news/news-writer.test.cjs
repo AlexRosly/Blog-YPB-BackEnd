@@ -16,7 +16,7 @@ const html = `<meta property="article:published_time" content="${notice.date}"><
   ${announcement.map(p => '<p>' + p + '</p>').join('')}
   <a href="https://example.org/OMIT">OMIT</a></article></main>`;
 const copy = require('./fixtures/news-copy.cjs');
-const audit = { decision: 'supported', issue: 'none', field: 'none', evidence: ['are scheduled for Sundays', 'Advance bookings are required'] };
+const audit = { travelerDecision: 'check both dates before you choose a hotel', tipEvidence: '', decision: 'supported', issue: 'none', field: 'none', evidence: ['are scheduled for Sundays', 'Advance bookings are required'] };
 const completed = value => ({
   status: 'completed',
   output: [{ type: 'reasoning' }, {
@@ -27,14 +27,14 @@ const completed = value => ({
 
 // Never use a real key or network. Check the call log outside the fake to catch swallowed transport errors.
 async function run({ item = notice, body = html, first = completed({ copy, issue: 'none' }), second = completed(audit),
-  model = 'configured' } = {}) {
+  model = 'configured', context } = {}) {
   const calls = [];
   const fetcher = async (url, options) => {
     calls.push({ url, ...options });
     if (calls.length === 1) return new Response(body);
     return Response.json(calls.length === 2 ? first : second);
   };
-  const result = await writeDraft(item, { apiKey: 'fixture', model, now, fetcher });
+  const result = await writeDraft(item, { apiKey: 'fixture', model, now, fetcher, context });
   return { calls, ...result };
 }
 
@@ -363,4 +363,175 @@ test('an independent reviewer cannot verify partial words, amounts or times as e
     assert.equal(result.code, 'evidence_invalid');
     assert.match(result.reason, /Section 1/);
   }
+});
+
+test('the existing fact check can suggest exact public photo subjects without a third model request', async () => {
+  const expanded = { ...copy, summary: copy.summary.replace('from Pittsburgh', 'from Pittsburgh International Airport') };
+  const { calls, photoSubjects, reason } = await run({
+    first: completed({ copy: expanded, issue: 'none' }),
+    second: completed({ ...audit, photoSubjects: ['Pittsburgh International Airport', 'Other Airport', 'https://example.org/'] }),
+  });
+  assert.equal(reason, '');
+  assert.deepEqual(photoSubjects, ['Pittsburgh International Airport']);
+  assert.equal(calls.length, 3);
+  assert(JSON.parse(calls[2].body).text.format.schema.required.includes('photoSubjects'));
+  const { groundedSubjects } = require('../../travel-news/newsPhotoRules');
+  assert.deepEqual(groundedSubjects(['Pittsburgh International Airport'], expanded,'Only an unrelated hotel.'), []);
+  assert.deepEqual(groundedSubjects(['Central Station','New York','Travel News'], expanded, announcement[0]), []);
+  assert.deepEqual(groundedSubjects(['Pittsburgh International Airport'], copy, announcement[0]), []);
+});
+
+const pitCopy = { ...copy, title: 'A weekend route from Pittsburgh International Airport to Sample Bay' };
+const localTip = { slot: 'C1', section: 2, text: 'If you are coming from Oakland or downtown Pittsburgh, the Airport Flyer is a transit option for reaching the airport.' };
+const lookup = async () => [require('../../travel-news/newsContextSources.json').find(row => row.id === 'pit-ground')];
+const tipEvidence = 'with downtown Pittsburgh and Oakland';
+const tipRun = (tip = localTip, support = tipEvidence, context = lookup) => run({
+  first: completed({ copy: pitCopy, issue: 'none', localTip: tip }),
+  second: completed({ ...audit, tipEvidence: support, photoSubjects: [] }), context,
+});
+
+test('a checked airport tip goes into one section only, with a registered reference and the same two model calls', async () => {
+  const value = await tipRun();
+  assert.equal(value.reason, '');
+  assert.equal(value.contextId, 'pit-ground');
+  assert.equal(value.copy.sections[1].paragraphs.at(-1), localTip.text);
+  assert.deepEqual(value.copy.sections[0], copy.sections[0]);
+  assert.equal(value.calls.length, 3);
+  for (const call of value.calls.slice(1)) {
+    const request = JSON.parse(call.body);
+    const input = JSON.parse(request.input);
+    assert.equal(input.assignment.format, 'transport');
+    assert.deepEqual(input.assignment.targetWords, [200,350]);
+    assert.deepEqual(input.background, [{ slot: 'C1', text: (await lookup())[0].text }]);
+    assert.doesNotMatch(request.input, /paragraphSha256|flypittsburgh|pit-ground|https?:/);
+    if (input.copy) {
+      assert.deepEqual(input.copy, pitCopy);
+      assert.deepEqual(input.localTip, localTip);
+      assert.ok(request.text.format.schema.required.includes('tipEvidence'));
+      assert.ok(request.text.format.schema.required.includes('travelerDecision'));
+    } else {
+      assert.ok(request.text.format.schema.required.includes('localTip'));
+      assert.match(request.instructions, /American English/);
+      assert.match(request.instructions, /mini FAQ/);
+    }
+  }
+});
+
+test('unsupported, timed, promotional, copied or misattributed notes drop out without losing the core article', async () => {
+  for (const options of [
+    [localTip, 'unrelated text with no evidence'], [localTip, ''], [{ ...localTip, slot: 'C2' }],
+    [{ ...localTip, text: 'A complimentary transfer operates every Saturday at 6 pm.' }],
+    [{ ...localTip, text: 'Save a seat on the free Airport Flyer before you leave.' }],
+    [{ ...localTip, text: 'Read more about Airport Flyer options at https://example.com/' }],
+    [{ ...localTip, text: (await lookup())[0].text }],
+    [{ ...localTip, text: 'From Oakland, take the Airport Flyer south to Pittsburgh.' }],
+    [{ ...localTip, text: 'Use the Airport Flyer from Boston to reach the airport.' }],
+    [{ ...localTip, text: 'From Oakland, take the Airport Flyer twice this week.' }],
+    [localTip, tipEvidence, async () => { throw Error('offline'); }],
+    [localTip, tipEvidence, async () => [{ ...(await lookup())[0], id: 'penang-transit' }]],
+    [localTip, tipEvidence, async () => [{ ...(await lookup())[0], text: 'See https://untrusted.example/ for offers.' }]],
+  ]) {
+    const { calls, ...result } = await tipRun(...options);
+    assert.deepEqual(result, { copy: pitCopy, reason: '' });
+    assert.equal(calls.length, 3);
+  }
+});
+
+test('a local source never replaces primary evidence or a supported traveler decision', async () => {
+  for (const [overrides, code] of [
+    [{ evidence: [tipEvidence, audit.evidence[1]] }, 'evidence_invalid'],
+    [{ travelerDecision: 'reach the hotel for free after landing' }, 'weak'],
+    [{ travelerDecision: copy.sections[0].heading }, 'weak'],
+    [{ travelerDecision: '' }, 'weak'],
+  ]) {
+    const value = await run({ first: completed({ copy: pitCopy, issue: 'none', localTip }), context: lookup,
+      second: completed({ ...audit, tipEvidence, ...overrides }) });
+    assert.equal(value.stage, 'review');
+    assert.equal(value.code, code);
+    assert.deepEqual(value.copy, pitCopy);
+    assert.equal(value.contextId, undefined);
+  }
+  const risky = { ...pitCopy, summary: pitCopy.summary + ' The additional bus costs $12.' };
+  assert.equal((await run({ first: completed({ copy: risky, issue: 'none' }), context: lookup })).stage, 'facts');
+});
+
+test('a specific short question is fine, while clickbait or fake personal experience stays in the desk before review', async () => {
+  for (const lead of ['You won’t believe what just opened.', 'Imagine yourself on this vacation.', 'We’ve tried this route.', 'In today’s fast-paced world, travel is a game changer.']) {
+    const promoted = { ...copy, summary: lead + ' ' + copy.summary };
+    const result = await run({ first: completed({ copy: promoted, issue: 'none', localTip: null }) });
+    assert.equal(result.code, 'weak');
+    assert.equal(result.stage, 'writer');
+    assert.equal(result.calls.length, 2);
+    assert.deepEqual(result.copy, promoted);
+  }
+});
+
+test('the urgent TriMet brief skips all enrichment reads and stays eligible without an image or extra lookup', async () => {
+  const brief = require('./fixtures/tri-portland.cjs');
+  const at = new Date('2026-12-30T09:21:00Z');
+  const input = { ...brief.trimet, checkedAt: at.toISOString() };
+  const assignments = [];
+  let reads = 0;
+  const result = await writeDraft(input, { now: at, apiKey: 'fixture', model: 'fixture',
+    context: async () => { reads++; return []; },
+    fetcher: async (url, request) => {
+      if (url === input.url) return new Response(brief.html);
+      assignments.push(JSON.parse(JSON.parse(request.body).input).assignment);
+      return Response.json(completed(assignments.length === 1 ? { copy: brief.copy, issue: 'none', localTip: null } : brief.audit));
+    } });
+  assert.equal(result.reason, '');
+  assert.equal(reads, 0);
+  assert.equal(assignments.length, 2);
+  assert.deepEqual(assignments[0].targetWords, [120,220]);
+});
+
+test('scheduled default writer connects trusted background, both model steps, publication and cover fallback exactly once', async t => {
+  const { store } = await require('./mongo.cjs').fixture(t);
+  const { tick } = require('../../travel-news/worker');
+  const { edit, readPublic } = require('../../travel-news/desk');
+  const { eastern } = require('../../travel-news/newsRules');
+  const original = process.env;
+  process.env = { TRAVEL_NEWS_OPENAI_KEY: 'offline', TRAVEL_NEWS_MODEL: 'gpt-6.2-sol',
+    TRAVEL_NEWS_DAILY_LIMIT: '50', TRAVEL_NEWS_CONTEXT_ENABLED: 'true' };
+  t.after(() => { process.env = original; });
+  const at = new Date();
+  const item = { ...notice, date: eastern.format(at), checkedAt: at.toISOString() };
+  const events = [];
+  t.mock.method(require('../../travel-news/newsContext'), 'collectContext', async () => {
+    events.push('context');
+    return lookup();
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === notice.url) {
+      events.push('source');
+      return new Response(html.replace(notice.date, item.date));
+    }
+    assert.equal(url, 'https://api.openai.com/v1/responses');
+    const request = JSON.parse(options.body);
+    const input = JSON.parse(request.input);
+    assert.equal(request.reasoning.effort, 'medium');
+    assert.equal(input.background.length, 1);
+    const name = request.text.format.name;
+    events.push(name);
+    return Response.json(completed(name === 'travel_report'
+      ? { issue:'none', copy: pitCopy, localTip } : { ...audit, photoSubjects:[], tipEvidence }));
+  });
+  await edit({ action:'mode', mode:'auto', revision:0 }, store, at);
+  const cycle = async time => tick(store, {
+    clock: () => time,
+    run: async () => ({ version: 1, generatedAt: time.toISOString(),
+      items: [{ ...item, checkedAt: time.toISOString() }], sources: [{ id: 'pit', received:1, verified:1, checked:1, unchecked:0 }] }),
+    photos: async () => { throw Error('photo offline'); },
+  });
+  await cycle(at);
+  assert.deepEqual(events, ['source', 'context', 'travel_report', 'travel_review']);
+  const result = (await readPublic(store, at)).published;
+  assert.equal(result.length, 1);
+  assert.equal(result[0].story.photo.provider, 'illustration');
+  assert.equal(result[0].details.references[0].href, (await lookup())[0].href);
+  assert.equal(result[0].details.sections[1].paragraphs.at(-1), localTip.text);
+  const later = new Date(+at + 6 * 3600000 + 1000);
+  await cycle(later);
+  assert.equal(events.length, 4);
+  assert.equal((await readPublic(store, later)).published.length, 1);
 });

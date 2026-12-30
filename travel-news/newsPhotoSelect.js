@@ -8,20 +8,22 @@ const { sources, verifyPage } = require('./travel-news-sources.cjs');
 const { request } = require('./collect-travel-news.cjs');
 const { prepareImage } = require('./newsPhotoAssets');
 const { checkedPhoto, commonsName, licenses, relevant, topics, text, contains, knownCredit, safeLabel } = require('./newsPhotoRules');
+const { visualKey, nearDuplicate } = require('./newsPhotoSimilarity');
+const { sourceImages, matchesSource } = require('./newsPhotoOrigin');
+const { searchBudget, batches } = require('./newsPhotoSearch');
 const library = require('./photo-library/verified.json');
 
 const list = value => Array.isArray(value) ? value : [value];
-const origin = 'https://commons.wikimedia.org';
 const fileHost = 'upload.wikimedia.org';
-const agent = 'TheWandered/1.0 (https://www.thewandered.com/travel-news)';
 const licenseFrom = url => [...licenses].find(([, link]) => url === link || url + '/' === link);
 
 // A publisher's site-wide copyright field, hero image, logo or og:image
 // alone is never a grant. Require rights on the article's actual ImageObject.
-function publisherCandidate(html, notice, names) {
+function publisherCandidate(html, notice, names, observe) {
   const dom = new JSDOM(html, { virtualConsole: new VirtualConsole() });
   try {
     const doc = dom.window.document;
+    if (observe) observe(sourceImages(doc, notice));
     const host = new URL(notice.href).hostname;
     const images = new Set([...doc.querySelectorAll('img[src]')].map(node => {
       try { return new URL(node.getAttribute('src'), notice.href).href; } catch { return ''; }
@@ -105,62 +107,10 @@ function commonsCandidate(page, names) {
     [...url.searchParams.keys()].some(k => !/^utm_(source|campaign|content)$/.test(k))) return;
   url.search = '';
   return { original: url.href, hosts: [fileHost], expected: { sha1: info.sha1 }, pageId: page.pageid,
+    landscape: info.width / info.height >= 1.35 && info.width / info.height <= 2.25,
+    highResolution: info.width >= 1800 && info.height >= 1013,
     photo: { provider: 'commons', href: info.descriptionurl, credit, title,
       caption: 'File photo — ' + description, alt: description, license: grant[0], licenseUrl: grant[1] } };
-}
-
-async function commonsPages(name, fetcher, byCategory) {
-  const params = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', maxlag: '5',
-    generator: 'search', gsrnamespace: '6', gsrlimit: '5', gsrsearch: '"' + name + '" filetype:bitmap',
-    prop: 'imageinfo|categories', cllimit: 'max', iiprop: 'url|mime|size|sha1|extmetadata',
-    iiextmetadatalanguage: 'en', iiextmetadatafilter: 'Artist|Credit|ObjectName|ImageDescription|Restrictions|LicenseUrl|LicenseShortName|Permission|Attribution' });
-  if (byCategory) {
-    for (const key of ['gsrnamespace', 'gsrlimit', 'gsrsearch']) params.delete(key);
-    params.set('generator', 'categorymembers');
-    params.set('gcmtitle', 'Category:' + name);
-    params.set('gcmtype', 'file');
-    params.set('gcmlimit', '10');
-  }
-  const response = await fetcher(origin + '/w/api.php?' + params, {
-    credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(9000),
-    headers: { 'User-Agent': agent, Accept: 'application/json' },
-  });
-  if (response.status !== 200 || !response.body || !/^application\/json\b/i.test(response.headers.get('content-type') || '')) {
-    await response.body?.cancel();
-    throw new Error('Commons search unavailable');
-  }
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.byteLength;
-    if (size > 1024 * 1024) throw new Error('Commons response too large');
-    chunks.push(chunk);
-  }
-  const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (!byCategory && data.error?.code === 'cirrussearch-too-busy-error') return [];
-  if (data.error || data.warnings || data.continue?.clcontinue) throw new Error('Commons could not verify results');
-  const pages = data.query?.pages;
-  if (!Array.isArray(pages)) return [];
-  return pages.slice(0, byCategory ? 10 : 5).sort((a, b) => (a.index || 0) - (b.index || 0));
-}
-
-async function searchCommons(name, fetcher) {
-  // Exact Commons categories are independent of full-text search. Do not
-  // retry a rate limit, access denial, timeout, maxlag or incomplete metadata.
-  for (const byCategory of [false, true]) {
-    const matches = [];
-    for (const page of await commonsPages(name, fetcher, byCategory)) {
-      try {
-        const match = commonsCandidate(page, [name]);
-        if (match) matches.push(match);
-      } catch { /* malformed metadata cannot qualify this file */ }
-    }
-    if (matches.length) {
-      const quality = match => /\b(?:aerial|exterior|skyline|panorama|from an airplane)\b/i.test(match.photo.alt) ? 1 : 0;
-      return matches.sort((a, b) => quality(b) - quality(a));
-    }
-  }
-  return [];
 }
 
 function selected(candidate, asset, notice, method) {
@@ -172,39 +122,151 @@ function selected(candidate, asset, notice, method) {
     ...(candidate.pageId && { pageId: candidate.pageId }) } };
 }
 
-async function selectPhoto(item, { fetcher = fetch, skipPublisher = false, onDenied = () => {} } = {}) {
+function reviewedPhoto(item) {
+  // A headline can use the city name instead of the operator. Require
+  // the exact reviewed article URL and corroboration in public copy.
+  return library.find(entry => entry.article === item.notice.href &&
+    (contains(item.copy.title, entry.subject) || (contains(item.notice.title, entry.subject) &&
+      contains(item.copy.summary, entry.subject))));
+}
+
+// Exact subject and license checks come first. Among qualified candidates
+// prefer relevant context and a crop that keeps most of the original frame.
+function rank(match, item) {
+  const context = words(item.copy.title + ' ' + item.copy.summary).split(' ');
+  const label = words(match.photo.alt + ' ' + match.photo.title);
+  const features = ['train', 'ferry', 'terminal', 'runway', 'station', 'platform', 'bridge', 'waterfront',
+    'exterior', 'entrance', 'hotel', 'valley', 'mountain', 'trail', 'bus', 'beach', 'harbor', 'lake'];
+  const overlap = features.filter(w => context.includes(w) && contains(label, w)).length;
+  return 5 * overlap + (match.landscape ? 2 : 0) + (match.highResolution ? 1 : 0);
+}
+
+async function selectPhoto(item, { fetcher = fetch, skipPublisher = false, onDenied = () => {},
+  used = () => false, report = () => {}, budget = searchBudget(), timeout = 40000, reviewedOnly = false } = {}) {
   const { notice } = item;
   const publisher = sources.find(s => s.id === notice.publisherId);
   if (!publisher || storyUrl(publisher, notice.href) !== notice.href) return;
-  const pin = library.find(entry => entry.article === notice.href && contains(item.copy.title, entry.subject));
-  const names = pin ? [pin.subject] : topics(item);
-  if (!skipPublisher && names.length) {
-    try {
-      const page = await request(publisher, notice.href, fetcher, AbortSignal.timeout(8500));
-      if (page.url === notice.href && verifyPage(publisher, notice, page)) {
-        const match = publisherCandidate(page.body, notice, names);
-        if (match) return selected(match, await prepareImage(match.original, fetcher, match.hosts), notice, 'image-license');
-      }
-    } catch (error) {
-      if (error?.status === 403 || error?.status === 429) onDenied(publisher.id);
-    }
-  }
-
-  // These reviewed Commons derivatives work even during a search outage.
-  // The source URL and current article subject must still match.
+  const pin = reviewedPhoto(item);
+  const unused = async candidate => {
+    candidate.evidence.visual = await visualKey(candidate.asset.large);
+    if (!used(candidate)) return candidate;
+    report('duplicates');
+  };
   if (pin) {
     if (!/^[0-9a-f]{64}$/.test(pin.id)) return;
     const file = path.join(__dirname, 'photo-library', pin.id);
     const [large, small] = await Promise.all([fs.readFile(file + '.webp'), fs.readFile(file + '-768.webp')]);
-    return selected(pin, { id: pin.id, large, small, originalSha256: pin.originalSha256 }, notice, 'reviewed-commons');
+    const result = await unused(selected(pin, { id: pin.id, large, small, originalSha256: pin.originalSha256 }, notice, 'reviewed-commons'));
+    if (result) return result;
   }
-  if (!names.length) return;
-  let inspected = 0;
-  for (const match of await searchCommons(names[0], fetcher)) {
+  if (reviewedOnly) return;
+  const names = topics(item).slice(0, 3);
+  if (!names.length) { report('noSubject'); return; }
+  let seen;
+  let publisherImage;
+  const deadline = AbortSignal.timeout(Math.max(1, Math.min(40000, Math.floor(timeout))));
+  // Reserve a short window for the licensed source if discovery runs slow.
+  const independent = AbortSignal.timeout(Math.max(1, Math.min(32000, Math.floor(timeout) - 8000)));
+  const network = async (url, init) => {
+    deadline.throwIfAborted();
+    const host = new URL(url).hostname;
+    if (budget.paused.has(host)) throw new Error('Photo host paused');
+    const limit = publisherImage && host !== new URL(notice.href).hostname ? independent : deadline;
+    limit.throwIfAborted();
+    const res = await fetcher(url, { ...init, signal: AbortSignal.any([limit, init.signal]) });
+    if ([403, 429].includes(res.status)) budget.paused.add(host);
+    return res;
+  };
+  if (!skipPublisher) {
     try {
-      return selected(match, await prepareImage(match.original, fetcher, match.hosts, match.expected), notice, 'commons-imageinfo');
-    } catch { if (++inspected >= 2) break; }
+      const page = await request(publisher, notice.href, network, AbortSignal.timeout(6500));
+      if (page.url === notice.href && verifyPage(publisher, notice, page)) {
+        publisherImage = publisherCandidate(page.body, notice, names, hints => { seen = hints; });
+      }
+    } catch (error) {
+      if (error?.status === 403 || error?.status === 429) onDenied(publisher.id);
+      report('sourceErrors');
+    }
   }
+
+  // Compare only a rights-cleared publisher asset. Never request a remote
+  // image merely because it appeared in the source markup.
+  let loaded;
+  const fromPublisher = () => {
+    if (!publisherImage) return;
+    if (!loaded) loaded = (async () => {
+      const m = publisherImage;
+      try {
+        const asset = await prepareImage(m.original, network, m.hosts);
+        return await unused(selected(m, asset, notice, 'image-license'));
+      } catch { report('assetErrors'); }
+    })();
+    return loaded;
+  };
+  const examined = new Set();
+  let downloads = 0;
+  let fallback;
+  let indexError;
+  async function tryCommons(match, via) {
+    downloads++;
+    try {
+      const asset = await prepareImage(match.original, network, match.hosts, match.expected);
+      const pick = selected(match, asset, notice, 'commons-imageinfo');
+      pick.evidence.via = via;
+      return await unused(pick);
+    } catch { report('assetErrors'); }
+  }
+  try {
+    search: for await (const { name, via, rows } of batches(names, network, budget, report)) {
+      const matches = [];
+      for (const page of rows) {
+        let m;
+        try { m = commonsCandidate(page, [name]); } catch { /* omit invalid metadata */ }
+        if (!m) { report('unverified'); continue; }
+        if (examined.has(m.pageId)) continue;
+        examined.add(m.pageId);
+        if (used({ photo: m.photo, evidence: { original: m.original, pageId: m.pageId } })) {
+          report('duplicates');
+          continue;
+        }
+        matches.push(m);
+      }
+      for (const m of matches.sort((a, b) => rank(b, item) - rank(a, item))) {
+        if (matchesSource(seen, m.original) || matchesSource(seen, m.photo.href)) {
+          report('sourceMatches');
+          fallback ??= { match: m, via };
+          continue;
+        }
+        if (downloads >= 3 || deadline.aborted || budget.paused.has(fileHost)) break search;
+        const result = await tryCommons(m, via);
+        if (!result) continue;
+        const original = await fromPublisher();
+        if (original && (original.evidence.sha256 === result.evidence.sha256 ||
+            nearDuplicate(original.evidence.visual, result.evidence.visual))) {
+          report('sourceMatches');
+          continue;
+        }
+        return result;
+      }
+      if (downloads >= 3 || deadline.aborted || budget.paused.has(fileHost)) break;
+    }
+  } catch (error) { indexError = error; report('indexErrors'); }
+  const original = await fromPublisher();
+  if (original) {
+    original.evidence.sourceFallback = true;
+    return original;
+  }
+  // The source can itself use a Commons image. Its Commons rights must
+  // still be verified, even when the article did not declare a license.
+  if (fallback && downloads < 3 && !deadline.aborted && !budget.paused.has(fileHost)) {
+    const result = await tryCommons(fallback.match, fallback.via);
+    if (result) {
+      result.evidence.sourceFallback = true;
+      return result;
+    }
+  }
+  if (indexError) throw indexError;
+  if (deadline.aborted || budget.paused.has(fileHost)) throw new Error('Photo lookup incomplete');
 }
 
-module.exports = { selectPhoto, topics, publisherCandidate, commonsCandidate, searchCommons };
+module.exports = { selectPhoto, reviewedPhoto, topics, publisherCandidate, commonsCandidate };

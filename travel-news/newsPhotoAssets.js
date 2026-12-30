@@ -81,6 +81,17 @@ async function prepareImage(url, fetcher = fetch, allowedHosts = ['upload.wikime
       (expected.sha1 !== undefined && expected.sha1 !== digest(buf, 'sha1'))) {
     throw new Error('Photo has changed since its rights check');
   }
+  return renderVariants(buf, format, originalSha256);
+}
+
+async function prepareIllustration(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length > maxBytes || !staticRaster(buf, 'webp')) {
+    throw new Error('Invalid illustration format');
+  }
+  return renderVariants(buf, 'webp', digest(buf));
+}
+
+async function renderVariants(buf, format, originalSha256) {
   // Keep native decoding outside the publication path. Missing native support
   // should affect only enrichment. Never store or serve the untrusted original.
   const sharp = require('sharp');
@@ -126,4 +137,4 @@ async function readAsset(db, id, width) {
   return validVariant(row?.[field]) ? row[field] : null;
 }
 
-module.exports = { prepareImage, saveAsset, readAsset };
+module.exports = { prepareImage, prepareIllustration, saveAsset, readAsset };
